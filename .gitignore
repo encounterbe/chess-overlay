@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Builds
+build/
+dist/
+release/
+installer/payload.zip
+
+# Stockfish (wird beim Build geladen bzw. lokal abgelegt, GPLv3)
+stockfish/
+stockfish*.exe
+
+# Lokales
+*.log
+.claude/

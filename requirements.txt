@@ -1,0 +1,7 @@
+mss
+opencv-python
+numpy
+chess
+pillow
+customtkinter
+pyinstaller
