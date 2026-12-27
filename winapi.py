@@ -1,4 +1,4 @@
-"""Windows-spezifische Hilfsfunktionen (ctypes)."""
+"""Windows-specific helpers (ctypes)."""
 from __future__ import annotations
 
 import ctypes
@@ -21,7 +21,7 @@ user32.GetParent.restype = wintypes.HWND
 
 
 def enable_dpi_awareness() -> None:
-    """Sorgt dafuer, dass Bildschirmaufnahme und Fensterkoordinaten in echten Pixeln rechnen."""
+    """Makes screen capture and window coordinates use real pixels."""
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -32,7 +32,7 @@ def enable_dpi_awareness() -> None:
 
 
 def virtual_screen() -> tuple[int, int, int, int]:
-    """(x, y, breite, hoehe) ueber alle Monitore."""
+    """(x, y, width, height) spanning all monitors."""
     return (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
             user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
 
@@ -49,23 +49,23 @@ def make_click_through(hwnd: int) -> None:
 
 
 def make_tool_window(hwnd: int) -> None:
-    """Kein Taskleisten-Eintrag (fuer das kleine Status-Overlay)."""
+    """No taskbar entry (used for the small status overlay)."""
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW)
 
 
 def exclude_from_capture(hwnd: int) -> bool:
-    """Das Overlay taucht dadurch nicht in der eigenen Bildschirmaufnahme auf
-    (Windows 10 2004+). Sonst wuerde das Gruen die Erkennung stoeren."""
+    """Keeps the overlay out of our own screen capture (Windows 10 2004+).
+    Otherwise the green highlight would confuse the recognition."""
     return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
 
 
 # ---------------------------------------------------------------------------
-# Offline-Schutz: Hinweise nur fuer lokale Programme, nicht fuer Browser /
-# Online-Schachseiten. So bleibt das Projekt ein Offline-Lernwerkzeug.
+# Offline guard: hints only for local programs, never for browsers or
+# online chess sites. This keeps the project an offline learning tool.
 # ---------------------------------------------------------------------------
 BLOCKED_PROCESSES = {
-    "msedge.exe", "firefox.exe", "opera.exe", "brave.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe",
     "vivaldi.exe", "iexplore.exe", "arc.exe", "chromium.exe", "librewolf.exe",
     "waterfox.exe", "yandex.exe", "chess.com.exe",
 }
@@ -105,7 +105,7 @@ def _is_cloaked(hwnd: int) -> bool:
 
 
 def window_at(x: int, y: int) -> tuple[str, str]:
-    """(Prozessname, Fenstertitel) des obersten fremden Fensters an Punkt (x, y)."""
+    """(process name, window title) of the topmost foreign window at point (x, y)."""
     own_pid = os.getpid()
     found: list[tuple[str, str]] = []
 
@@ -121,7 +121,7 @@ def window_at(x: int, y: int) -> tuple[str, str]:
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         if rect.left <= x < rect.right and rect.top <= y < rect.bottom:
             found.append((_process_name(pid.value), _window_title(hwnd)))
-            return False   # EnumWindows liefert in Z-Reihenfolge -> erster Treffer ist oben
+            return False   # EnumWindows walks in Z order -> the first hit is on top
         return True
 
     user32.EnumWindows(callback, 0)
@@ -131,9 +131,9 @@ def window_at(x: int, y: int) -> tuple[str, str]:
 def online_block_reason(x: int, y: int) -> str | None:
     proc, title = window_at(x, y)
     if proc in BLOCKED_PROCESSES:
-        return f"Browser erkannt ({proc})"
+        return f"browser detected ({proc})"
     low = title.lower()
     for part in BLOCKED_TITLE_PARTS:
         if part in low:
-            return f"Online-Schachseite erkannt ({part})"
+            return f"online chess site detected ({part})"
     return None

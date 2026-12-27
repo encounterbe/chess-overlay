@@ -1,14 +1,14 @@
-"""Bilderkennung: Brettbild -> Figurenstellung.
+"""Image recognition: board image -> piece placement.
 
-Idee:
-  * Das Brett wird in 8x8 Felder zerlegt.
-  * Pro Feld wird die Hintergrundfarbe aus dem Rand des Feldes geschaetzt
-    (Median). Damit stoeren farbige "letzter Zug"-Markierungen nicht.
-  * Alle Pixel, die deutlich von dieser Hintergrundfarbe abweichen, gehoeren
-    zur Figur (Maske).
-  * Aus Maske + Helligkeit entsteht ein Merkmalsvektor, der mit Vorlagen
-    verglichen wird. Die Vorlagen werden einmalig aus der Grundstellung
-    gelernt (Kalibrierung) - das funktioniert dadurch mit jedem Brett-/Figurendesign.
+Idea:
+  * The board is split into 8x8 squares.
+  * For each square the background color is estimated from the square's
+    border (median), so colored "last move" highlights do not get in the way.
+  * Every pixel that differs clearly from that background belongs to the
+    piece (mask).
+  * Mask + brightness form a feature vector that is compared with templates.
+    The templates are learned once from the start position (calibration),
+    so this works with any board and piece design.
 """
 from __future__ import annotations
 
@@ -18,13 +18,13 @@ import chess
 import cv2
 import numpy as np
 
-S = 48                 # Feldgroesse nach dem Skalieren
-MARGIN = S // 10       # Randbreite fuer die Hintergrundschaetzung
-DIFF_THRESHOLD = 60    # Summe |B|+|G|+|R| ab der ein Pixel als "Figur" zaehlt
+S = 48                 # square size after scaling
+MARGIN = S // 10       # border width used for the background estimate
+DIFF_THRESHOLD = 60    # sum |B|+|G|+|R| from which a pixel counts as "piece"
 
 
 def split_squares(board_img: np.ndarray) -> list[list[np.ndarray]]:
-    """Zerlegt das Brettbild (BGR) in 8x8 Felder, Index [zeile_oben][spalte_links]."""
+    """Splits the board image (BGR) into 8x8 squares, indexed [row_from_top][col_from_left]."""
     h, w = board_img.shape[:2]
     rows = []
     for r in range(8):
@@ -39,9 +39,9 @@ def split_squares(board_img: np.ndarray) -> list[list[np.ndarray]]:
 
 @dataclass
 class SquareInfo:
-    occupancy: float        # Anteil Figurenpixel im Feldinneren
-    brightness: float       # mittlere Helligkeit der Figurenpixel (0..1)
-    feature: np.ndarray     # Merkmalsvektor fuer den Vorlagenvergleich
+    occupancy: float        # share of piece pixels inside the square
+    brightness: float       # mean brightness of the piece pixels (0..1)
+    feature: np.ndarray     # feature vector for template matching
 
 
 def analyse_square(sq: np.ndarray) -> SquareInfo:
@@ -61,7 +61,7 @@ def analyse_square(sq: np.ndarray) -> SquareInfo:
     occupancy = float(mask[m:-m, m:-m].mean())
     brightness = float(gray[mask].mean()) if mask.any() else 0.0
     maskf = mask.astype(np.float32)
-    # leicht weichzeichnen -> toleranter gegen ein paar Pixel Versatz
+    # slight blur -> tolerant to a few pixels of offset
     maskf = cv2.GaussianBlur(maskf, (5, 5), 0)
     grayf = cv2.GaussianBlur(gray * mask, (5, 5), 0)
     feature = np.concatenate([maskf.ravel(), grayf.ravel()])
@@ -69,7 +69,7 @@ def analyse_square(sq: np.ndarray) -> SquareInfo:
 
 
 def screen_to_square(row: int, col: int, white_bottom: bool) -> int:
-    """Bildschirmposition (Zeile von oben, Spalte von links) -> chess.Square."""
+    """Screen position (row from top, column from left) -> chess.Square."""
     if white_bottom:
         return chess.square(col, 7 - row)
     return chess.square(7 - col, row)
@@ -87,21 +87,21 @@ class PieceClassifier:
     templates: dict[str, list[np.ndarray]] = field(default_factory=dict)
     occupancy_threshold: float = 0.05
     white_bottom: bool = True
-    bright_thr: float = -1.0     # Helligkeitsschwelle hell/dunkel (-1 = nicht verwenden)
+    bright_thr: float = -1.0     # light/dark brightness threshold (-1 = do not use)
 
-    # ---------- Kalibrierung ----------
+    # ---------- Calibration ----------
     @classmethod
     def from_start_position(cls, board_img: np.ndarray) -> "PieceClassifier":
-        """Lernt Vorlagen aus einem Bild der Grundstellung."""
+        """Learns templates from an image of the start position."""
         return cls.from_position(board_img, chess.Board())
 
     @classmethod
     def from_position(cls, board_img: np.ndarray, start: chess.Board,
                       fallback: "PieceClassifier | None" = None) -> "PieceClassifier":
-        """Lernt Vorlagen aus einem Bild einer bekannten Stellung (z. B. FEN einer
-        laufenden Partie). Erkennt dabei automatisch, ob Weiss unten oder oben steht:
-        Es wird die Ausrichtung genommen, bei der hellere Figuren auf den weissen
-        Feldern stehen. Fehlende Figurentypen werden aus `fallback` uebernommen."""
+        """Learns templates from an image of a known position (e.g. the FEN of a
+        game in progress). Detects automatically whether White is at the bottom
+        or the top: the orientation in which the brighter pieces stand on the
+        white pieces' squares wins. Missing piece types are taken from `fallback`."""
         squares = split_squares(board_img)
         infos = [[analyse_square(squares[r][c]) for c in range(8)] for r in range(8)]
 
@@ -132,15 +132,15 @@ class PieceClassifier:
                     templates.setdefault(piece.symbol(), []).append(info.feature)
 
         if not empty_occ or not piece_occ:
-            raise ValueError("Kalibrierung fehlgeschlagen: Stellung ohne leere oder besetzte Felder.")
+            raise ValueError("Calibration failed: position has no empty or no occupied squares.")
         lo, hi = max(empty_occ), min(piece_occ)
         if hi <= lo:
             raise ValueError(
-                "Kalibrierung fehlgeschlagen: leere und besetzte Felder sind nicht "
-                "unterscheidbar. Steht die Grundstellung auf dem Brett und ist der "
-                "Ausschnitt genau gewaehlt?")
-        # Farbe ueber die Helligkeit: nur nutzen, wenn helle und dunkle Figuren
-        # in der Kalibrierung sauber getrennt sind (bei fast allen Figurensaetzen).
+                "Calibration failed: empty and occupied squares cannot be told "
+                "apart. Is the start position on the board and was the area "
+                "selected precisely?")
+        # Color from brightness: only used if light and dark pieces are cleanly
+        # separated in the calibration (true for almost every piece set).
         wb = [infos[r][c].brightness for r in range(8) for c in range(8)
               if (p := start.piece_at(screen_to_square(r, c, white_bottom))) and p.color]
         bb = [infos[r][c].brightness for r in range(8) for c in range(8)
@@ -153,10 +153,10 @@ class PieceClassifier:
                 templates.setdefault(sym, list(feats))
         return cls(templates, (lo + hi) / 2, white_bottom, bright_thr)
 
-    # ---------- Erkennung ----------
+    # ---------- Recognition ----------
     def _candidates(self, board_img: np.ndarray) -> dict[tuple[int, int], list[tuple[float, str]]]:
-        """Pro besetztem Bildschirmfeld (zeile, spalte): Liste (Abstand, Symbol), bester zuerst.
-        Ist die Farbe ueber die Helligkeit eindeutig, bleiben nur Figuren dieser Farbe."""
+        """For each occupied screen square (row, col): list of (distance, symbol), best first.
+        If the brightness decides the color clearly, only pieces of that color remain."""
         out = {}
         squares = split_squares(board_img)
         for r in range(8):
@@ -178,20 +178,20 @@ class PieceClassifier:
         return out
 
     def classify_board(self, board_img: np.ndarray) -> dict[int, str]:
-        """Liefert {chess.Square: Figurensymbol} fuer alle besetzten Felder."""
+        """Returns {chess.Square: piece symbol} for all occupied squares."""
         return {screen_to_square(r, c, self.white_bottom): cands[0][1]
                 for (r, c), cands in self._candidates(board_img).items()}
 
     def read_position(self, board_img: np.ndarray) -> "Reading":
-        """Liest eine unbekannte Stellung (Einstieg mitten in der Partie).
+        """Reads an unknown position (joining a game in progress).
 
-        Anders als beim Verfolgen muss hier jeder Figurentyp stimmen. Deshalb:
-          1. Regeln erzwingen: genau ein Koenig pro Farbe, keine Bauern auf der
-             Grundreihe, hoechstens 8 Bauern. Verstoesse werden mit dem
-             naechstbesten Kandidaten desselben Feldes korrigiert.
-          2. Beide Ausrichtungen pruefen (Brett im Programm gedreht?) und die
-             plausiblere nehmen: Bauern ziehen "nach vorn", Koenige stehen eher
-             auf der eigenen Seite, Bauern auf ihrer Startreihe.
+        Unlike tracking, every piece type has to be right here. Therefore:
+          1. Enforce the rules: exactly one king per color, no pawns on a back
+             rank, at most 8 pawns. Violations are fixed with the next best
+             candidate for the same square.
+          2. Try both orientations (board flipped in the chess program?) and
+             take the more plausible one: pawns move "forward", kings tend to
+             stand on their own side, pawns on their starting rank.
         """
         cands = self._candidates(board_img)
         best = None
@@ -203,7 +203,7 @@ class PieceClassifier:
                 best = Reading(wb, placement, fixes, score)
         return best
 
-    # ---------- Speichern / Laden ----------
+    # ---------- Save / load ----------
     def save(self, path: str, region: tuple[int, int, int, int]) -> None:
         data = {"region": np.array(region), "occ": np.array(self.occupancy_threshold),
                 "white_bottom": np.array(self.white_bottom),
@@ -230,13 +230,13 @@ class PieceClassifier:
 class Reading:
     white_bottom: bool
     placement: dict[int, str]
-    fixes: int          # wie viele Felder per Regel korrigiert wurden
+    fixes: int          # how many squares were corrected by the rules
     score: float
 
 
 def solve_constraints(placed: dict[int, list[tuple[float, str]]]) -> tuple[dict[int, str], int]:
-    """Waehlt pro Feld ein Symbol, sodass die Grundregeln einer Stellung gelten.
-    Die Farbe eines Feldes bleibt dabei die des besten Kandidaten."""
+    """Picks one symbol per square so that the basic rules of a position hold.
+    The color of a square stays that of its best candidate."""
     choice = {sq: 0 for sq in placed}
     fixes = 0
 
@@ -247,7 +247,7 @@ def solve_constraints(placed: dict[int, list[tuple[float, str]]]) -> tuple[dict[
         return placed[sq][i][0]
 
     def next_option(sq, allowed) -> bool:
-        """Naechstbesten Kandidaten derselben Farbe waehlen, der `allowed` erfuellt."""
+        """Switch to the next best candidate of the same color that satisfies `allowed`."""
         color = sym(sq).isupper()
         for i, (_, s) in enumerate(placed[sq]):
             if s.isupper() == color and allowed(s) and i != choice[sq]:
@@ -255,7 +255,7 @@ def solve_constraints(placed: dict[int, list[tuple[float, str]]]) -> tuple[dict[
                 return True
         return False
 
-    # Bauern auf der Grundreihe sind unmoeglich
+    # pawns on a back rank are impossible
     for sq in placed:
         if sym(sq).lower() == "p" and chess.square_rank(sq) in (0, 7):
             fixes += next_option(sq, lambda s: s.lower() != "p")
@@ -264,12 +264,12 @@ def solve_constraints(placed: dict[int, list[tuple[float, str]]]) -> tuple[dict[
         king = "K" if color else "k"
         mine = [sq for sq in placed if sym(sq).isupper() == color]
         kings = [sq for sq in mine if sym(sq) == king]
-        if len(kings) > 1:      # bester Koenig bleibt, Rest -> naechstbester Typ
+        if len(kings) > 1:      # best king stays, the rest -> next best type
             kings.sort(key=lambda sq: cost(sq, choice[sq]))
             for sq in kings[1:]:
                 fixes += next_option(sq, lambda s: s.lower() != "k" and
                                      not (s.lower() == "p" and chess.square_rank(sq) in (0, 7)))
-        elif not kings and mine:   # Feld, auf dem "Koenig" am wenigsten Aufpreis kostet
+        elif not kings and mine:   # the square where "king" costs the least extra
             def extra(sq):
                 ks = [d for d, s in placed[sq] if s == king]
                 return (ks[0] - cost(sq, choice[sq])) if ks else float("inf")
@@ -287,7 +287,7 @@ def solve_constraints(placed: dict[int, list[tuple[float, str]]]) -> tuple[dict[
 
 
 def plausibility(placement: dict[int, str]) -> float:
-    """Je hoeher, desto eher ist die Ausrichtung richtig (Weiss zieht 'nach oben')."""
+    """The higher, the more likely the orientation is right (White moves 'up')."""
     score = 0.0
     wp = [chess.square_rank(s) for s, p in placement.items() if p == "P"]
     bp = [chess.square_rank(s) for s, p in placement.items() if p == "p"]

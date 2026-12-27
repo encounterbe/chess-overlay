@@ -1,14 +1,14 @@
-"""Installer / Deinstaller fuer Schach-Overlay (Darkmode, animiert).
+"""Installer / uninstaller for Chess Overlay (dark mode, animated).
 
-Wird mit PyInstaller zu "SchachOverlay-Setup-<version>.exe" gebaut; die Programmdateien
-stecken als payload.zip darin (siehe build_installer.ps1).
+Built with PyInstaller into "ChessOverlay-Setup-<version>.exe"; the program files
+are embedded as payload.zip (see build_installer.ps1).
 
-  Setup.exe                     -> Installations-Assistent
-  Setup.exe --silent [--dir D]  -> ohne Oberflaeche installieren
-  Uninstall.exe --uninstall     -> Deinstallation (liegt im Programmordner)
+  Setup.exe                     -> installation wizard
+  Setup.exe --silent [--dir D]  -> install without a UI
+  Uninstall.exe --uninstall     -> uninstall (lives in the program folder)
 
-Installiert pro Benutzer nach %LOCALAPPDATA%\\Programs\\Schach-Overlay - keine
-Administratorrechte noetig. Eintrag unter "Apps & Features" (HKCU).
+Installs per user to %LOCALAPPDATA%\\Programs\\Chess Overlay - no administrator
+rights needed. Registered under "Apps & features" (HKCU).
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ import zipfile
 from tkinter import filedialog
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))          # version.py im Projektordner
+sys.path.insert(0, os.path.dirname(HERE))          # version.py lives in the project folder
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -41,13 +41,20 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
 
 from version import APP_NAME, APP_VERSION, PUBLISHER
 
-APP_EXE = "SchachOverlay.exe"
+APP_EXE = "ChessOverlay.exe"
 UNINST_EXE = "Uninstall.exe"
-REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SchachOverlay"
+UNINSTALL_ROOT = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+REG_KEY = UNINSTALL_ROOT + r"\ChessOverlay"
 DEFAULT_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", APP_NAME)
-DATA_DIR = os.path.join(os.environ.get("APPDATA", ""), "SchachOverlay")
+DATA_DIR = os.path.join(os.environ.get("APPDATA", ""), "ChessOverlay")
 LINK_NAME = f"{APP_NAME}.lnk"
-MANIFEST = "install_manifest.txt"     # Liste aller installierten Dateien (fuer die Deinstallation)
+MANIFEST = "install_manifest.txt"     # list of all installed files (used when uninstalling)
+
+# version 1.1.0 and older were installed under the German name "Schach-Overlay"
+LEGACY_REG_KEY = UNINSTALL_ROOT + r"\SchachOverlay"
+LEGACY_APP_EXE = "SchachOverlay.exe"
+LEGACY_LINK_NAME = "Schach-Overlay.lnk"
+LEGACY_DATA_DIR = os.path.join(os.environ.get("APPDATA", ""), "SchachOverlay")
 NO_WINDOW = 0x08000000
 
 FROZEN = getattr(sys, "frozen", False)
@@ -68,7 +75,7 @@ HERO_W = 290
 
 
 # ---------------------------------------------------------------------------
-# Windows-Helfer
+# Windows helpers
 # ---------------------------------------------------------------------------
 def shell_folder(csidl: int) -> str:
     buf = ctypes.create_unicode_buffer(260)
@@ -81,12 +88,12 @@ def desktop_dir() -> str:
 
 
 def programs_dir() -> str:
-    return shell_folder(0x02)        # CSIDL_PROGRAMS (Startmenue\Programme)
+    return shell_folder(0x02)        # CSIDL_PROGRAMS (Start menu\Programs)
 
 
 def create_shortcuts(target: str, links: list[str]) -> None:
-    """Verknuepfungen ueber WScript.Shell (PowerShell); Pfade per Umgebungsvariablen,
-    damit Leer- und Sonderzeichen keine Probleme machen."""
+    """Shortcuts via WScript.Shell (PowerShell); paths are passed as environment
+    variables so spaces and special characters cause no trouble."""
     if not links:
         return
     script = ("$ws = New-Object -ComObject WScript.Shell; "
@@ -94,7 +101,7 @@ def create_shortcuts(target: str, links: list[str]) -> None:
               "$s.TargetPath = $env:SO_TARGET; $s.WorkingDirectory = $env:SO_DIR; "
               "$s.IconLocation = $env:SO_TARGET + ',0'; $s.Description = $env:SO_DESC; $s.Save() }")
     env = dict(os.environ, SO_LINKS="|".join(links), SO_TARGET=target,
-               SO_DIR=os.path.dirname(target), SO_DESC=f"{APP_NAME} – Offline-Analyse mit Stockfish")
+               SO_DIR=os.path.dirname(target), SO_DESC=f"{APP_NAME} – offline analysis with Stockfish")
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                     "-Command", script], env=env, check=True, creationflags=NO_WINDOW,
                    capture_output=True, timeout=60)
@@ -115,9 +122,9 @@ def write_uninstall_key(install_dir: str, size_kb: int) -> None:
         winreg.SetValueEx(k, "NoRepair", 0, winreg.REG_DWORD, 1)
 
 
-def read_install_dir() -> str | None:
+def read_install_dir(key: str = REG_KEY) -> str | None:
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY) as k:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
             return winreg.QueryValueEx(k, "InstallLocation")[0]
     except OSError:
         return None
@@ -134,18 +141,18 @@ def file_in_use(path: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Installation / Deinstallation (laeuft im Hintergrund-Thread)
+# Install / uninstall (runs in a background thread)
 # ---------------------------------------------------------------------------
 class AppRunning(Exception):
     pass
 
 
 def install(target: str, desktop: bool, startmenu: bool, stockfish: bool, report) -> None:
-    """report(fortschritt 0..1, text)"""
-    report(0.02, "Prüfe Zielordner …")
+    """report(progress 0..1, text)"""
+    report(0.02, "Checking the target folder …")
     exe = os.path.join(target, APP_EXE)
     if file_in_use(exe):
-        raise AppRunning("Schach-Overlay läuft noch. Bitte schließen und erneut versuchen.")
+        raise AppRunning(f"{APP_NAME} is still running. Please close it and try again.")
     os.makedirs(target, exist_ok=True)
 
     payload = os.path.join(RES, "payload.zip")
@@ -155,7 +162,7 @@ def install(target: str, desktop: bool, startmenu: bool, stockfish: bool, report
         total = sum(m.file_size for m in members) or 1
         done = 0
         for m in members:
-            report(0.05 + 0.8 * done / total, f"Entpacke {m.filename}")
+            report(0.05 + 0.8 * done / total, f"Extracting {m.filename}")
             dest = os.path.join(target, *m.filename.split("/"))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with z.open(m) as src, open(dest, "wb") as dst:
@@ -165,18 +172,18 @@ def install(target: str, desktop: bool, startmenu: bool, stockfish: bool, report
                         break
                     dst.write(chunk)
                     done += len(chunk)
-                    report(0.05 + 0.8 * done / total, f"Entpacke {m.filename}")
+                    report(0.05 + 0.8 * done / total, f"Extracting {m.filename}")
 
-    report(0.88, "Richte Deinstallation ein …")
+    report(0.88, "Setting up the uninstaller …")
     installed = [m.filename.replace("/", os.sep) for m in members]
-    if UNINST_EXE not in installed and FROZEN:   # Fallback: Setup selbst als Deinstaller
+    if UNINST_EXE not in installed and FROZEN:   # fallback: use the setup itself as the uninstaller
         shutil.copy2(sys.executable, os.path.join(target, UNINST_EXE))
         installed.append(UNINST_EXE)
     installed.append(MANIFEST)
     with open(os.path.join(target, MANIFEST), "w", encoding="utf-8") as f:
         f.write("\n".join(installed))
 
-    report(0.92, "Erstelle Verknüpfungen …")
+    report(0.92, "Creating shortcuts …")
     links = []
     if desktop:
         links.append(os.path.join(desktop_dir(), LINK_NAME))
@@ -185,64 +192,87 @@ def install(target: str, desktop: bool, startmenu: bool, stockfish: bool, report
     try:
         create_shortcuts(exe, links)
     except Exception:
-        pass   # Verknuepfungen sind kein Grund, die Installation abzubrechen
+        pass   # shortcuts are no reason to abort the installation
 
-    report(0.97, "Registriere in „Apps & Features“ …")
+    report(0.95, "Registering in “Apps & features” …")
     size = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(target) for f in fs)
     write_uninstall_key(target, size // 1024)
-    report(1.0, "Fertig")
+    report(0.98, "Cleaning up older versions …")
+    remove_legacy_install(target)
+    report(1.0, "Done")
 
 
-def remove_installed_files(target: str) -> None:
-    """Loescht nur, was laut Manifest installiert wurde, danach leere Ordner.
-    So bleibt alles erhalten, was der Benutzer selbst in den Ordner gelegt hat."""
+def remove_legacy_install(new_target: str) -> None:
+    """Removes an installation of 1.1.0 or older (German name "Schach-Overlay").
+    Its settings stay: the app copies them over on first start."""
+    old = read_install_dir(LEGACY_REG_KEY)
+    if old and os.path.normcase(os.path.abspath(old)) != os.path.normcase(os.path.abspath(new_target)):
+        if file_in_use(os.path.join(old, LEGACY_APP_EXE)):
+            return   # still running - leave it alone, it can be uninstalled later
+        remove_installed_files(old, [LEGACY_APP_EXE, UNINST_EXE, "README.md", "LICENSE"])
+    for folder in (desktop_dir(), programs_dir()):
+        try:
+            os.remove(os.path.join(folder, LEGACY_LINK_NAME))
+        except OSError:
+            pass
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, LEGACY_REG_KEY)
+    except OSError:
+        pass
+
+
+def remove_installed_files(target: str, known: list[str] | None = None) -> None:
+    """Deletes only what the manifest lists as installed, then empty folders.
+    Anything the user put into the folder themselves is kept."""
     manifest = os.path.join(target, MANIFEST)
     if os.path.isfile(manifest):
         with open(manifest, encoding="utf-8") as f:
             files = [line.strip() for line in f if line.strip()]
-    else:   # aeltere Installation ohne Manifest: nur die bekannten Dateien
-        files = [APP_EXE, UNINST_EXE, "README.md", "LICENSE"]
+    else:   # older installation without a manifest: only the known files
+        files = known or [APP_EXE, UNINST_EXE, "README.md", "LICENSE"]
     root = os.path.normcase(os.path.abspath(target))
     for rel in files:
         path = os.path.abspath(os.path.join(target, rel))
         if not os.path.normcase(path).startswith(root + os.sep):
-            continue   # nie ausserhalb des Programmordners loeschen
+            continue   # never delete anything outside the program folder
         try:
             os.remove(path)
         except OSError:
             pass
     for dp, _, _ in sorted(os.walk(target), key=lambda x: -len(x[0])):
         try:
-            os.rmdir(dp)        # nur leere Ordner
+            os.rmdir(dp)        # empty folders only
         except OSError:
             pass
 
 
 def uninstall(target: str, keep_settings: bool, report) -> None:
-    report(0.05, "Prüfe, ob Schach-Overlay läuft …")
+    report(0.05, f"Checking whether {APP_NAME} is running …")
     if file_in_use(os.path.join(target, APP_EXE)):
-        raise AppRunning("Schach-Overlay läuft noch. Bitte schließen und erneut versuchen.")
-    report(0.2, "Entferne Verknüpfungen …")
+        raise AppRunning(f"{APP_NAME} is still running. Please close it and try again.")
+    report(0.2, "Removing shortcuts …")
     for folder in (desktop_dir(), programs_dir()):
         try:
             os.remove(os.path.join(folder, LINK_NAME))
         except OSError:
             pass
-    report(0.4, "Entferne Programmdateien …")
+    report(0.4, "Removing program files …")
     remove_installed_files(target)
-    if not keep_settings and os.path.isdir(DATA_DIR):
-        report(0.75, "Entferne Einstellungen & Kalibrierung …")
-        shutil.rmtree(DATA_DIR, ignore_errors=True)
-    report(0.9, "Entferne Eintrag aus „Apps & Features“ …")
+    if not keep_settings:
+        report(0.75, "Removing settings & calibration …")
+        for d in (DATA_DIR, LEGACY_DATA_DIR):
+            if os.path.isdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+    report(0.9, "Removing the “Apps & features” entry …")
     try:
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, REG_KEY)
     except OSError:
         pass
-    report(1.0, "Fertig")
+    report(1.0, "Done")
 
 
 # ---------------------------------------------------------------------------
-# Grafik: Seitenleiste mit Verlauf, Brettmuster und schwebendem Springer
+# Graphics: side panel with gradient, board pattern and a floating knight
 # ---------------------------------------------------------------------------
 def _font(name: str, size: int):
     try:
@@ -258,7 +288,7 @@ def hero_background(w: int, h: int, s: float) -> Image.Image:
     for y in range(h):
         t = y / max(1, h - 1)
         d.line([(0, y), (w, y)], fill=tuple(int(a + (b - a) * t) for a, b in zip(top, bottom)))
-    # schraeg ausgeblendetes Brettmuster unten
+    # board pattern at the bottom that fades out
     board = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     bd = ImageDraw.Draw(board)
     sq = int(34 * s)
@@ -271,7 +301,7 @@ def hero_background(w: int, h: int, s: float) -> Image.Image:
     img = Image.alpha_composite(img.convert("RGBA"), board)
     d = ImageDraw.Draw(img)
     d.text((int(28 * s), int(250 * s)), APP_NAME, font=_font("segoeuib.ttf", int(26 * s)), fill=TEXT)
-    d.text((int(28 * s), int(288 * s)), "Offline-Analyse mit Stockfish", font=_font("segoeui.ttf", int(13 * s)),
+    d.text((int(28 * s), int(288 * s)), "Offline analysis with Stockfish", font=_font("segoeui.ttf", int(13 * s)),
            fill=(167, 176, 192))
     d.rounded_rectangle([int(28 * s), int(318 * s), int(98 * s), int(342 * s)], radius=int(12 * s),
                         fill=(22, 163, 74))
@@ -297,13 +327,13 @@ def ease_out(t: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Oberflaeche
+# User interface
 # ---------------------------------------------------------------------------
 class Wizard(ctk.CTk):
     def __init__(self, mode: str, target: str | None) -> None:
         super().__init__(fg_color=BG)
         self.mode = mode
-        title = "Installation" if mode == "install" else "Deinstallation"
+        title = "Setup" if mode == "install" else "Uninstall"
         self.title(f"{APP_NAME} {APP_VERSION} – {title}")
         self.geometry(f"{WIN_W}x{WIN_H}")
         self.resizable(False, False)
@@ -335,7 +365,7 @@ class Wizard(ctk.CTk):
         self.attributes("-alpha", 0.0)
         self._fade_in(0)
 
-    # ---------- Grundgeruest ----------
+    # ---------- Skeleton ----------
     def scale(self) -> float:
         try:
             return ctk.ScalingTracker.get_window_scaling(self)
@@ -357,7 +387,7 @@ class Wizard(ctk.CTk):
         self._float()
 
     def _float(self) -> None:
-        """Springer schwebt sanft auf und ab."""
+        """The knight floats gently up and down."""
         t = time.perf_counter() - self._t0
         y = self.knight_y + math.sin(t * 1.6) * 6 * self.scale()
         self.hero.coords(self.knight, int(8 * self.scale()), y)
@@ -371,8 +401,8 @@ class Wizard(ctk.CTk):
 
         self.steps_bar = ctk.CTkFrame(right, fg_color="transparent")
         self.steps_bar.grid(row=0, column=0, sticky="ew", padx=34, pady=(26, 0))
-        names = ["Willkommen", "Optionen", "Installation", "Fertig"] if self.mode == "install" \
-            else ["Bestätigen", "Entfernen", "Fertig"]
+        names = ["Welcome", "Options", "Install", "Done"] if self.mode == "install" \
+            else ["Confirm", "Remove", "Done"]
         self.step_labels = []
         for i, n in enumerate(names):
             lbl = ctk.CTkLabel(self.steps_bar, text=f"{i + 1}  {n}", text_color="#4b5263",
@@ -389,15 +419,15 @@ class Wizard(ctk.CTk):
 
         foot = ctk.CTkFrame(right, fg_color="transparent")
         foot.grid(row=2, column=0, sticky="ew", padx=34, pady=22)
-        self.btn_cancel = ctk.CTkButton(foot, text="Abbrechen", width=110, height=38, corner_radius=10,
+        self.btn_cancel = ctk.CTkButton(foot, text="Cancel", width=110, height=38, corner_radius=10,
                                         fg_color="transparent", hover_color=CARD, border_width=1,
                                         border_color=BORDER, text_color=MUTED, command=self.on_cancel)
         self.btn_cancel.pack(side="left")
-        self.btn_next = ctk.CTkButton(foot, text="Weiter", width=150, height=38, corner_radius=10,
+        self.btn_next = ctk.CTkButton(foot, text="Next", width=150, height=38, corner_radius=10,
                                       fg_color=GREEN_DARK, hover_color="#15803d",
                                       font=ctk.CTkFont(size=14, weight="bold"))
         self.btn_next.pack(side="right")
-        self.btn_back = ctk.CTkButton(foot, text="Zurück", width=100, height=38, corner_radius=10,
+        self.btn_back = ctk.CTkButton(foot, text="Back", width=100, height=38, corner_radius=10,
                                       fg_color=CARD, hover_color="#262b36")
 
     def set_step(self, idx: int) -> None:
@@ -430,7 +460,7 @@ class Wizard(ctk.CTk):
             self.after(16, lambda: self._fade_in(i + 1))
 
     def show_page(self, frame, animate: bool = True) -> None:
-        """Neue Seite gleitet von rechts herein, alte nach links hinaus."""
+        """The new page slides in from the right, the old one out to the left."""
         old, self.page = self.page, frame
         if not animate or old is None:
             if old is not None:
@@ -459,17 +489,17 @@ class Wizard(ctk.CTk):
         else:
             self.btn_back.pack_forget()
 
-    # ---------- Seiten: Installation ----------
+    # ---------- Pages: install ----------
     def page_welcome(self):
         self.set_step(0)
         f = ctk.CTkFrame(self.host, fg_color=BG, corner_radius=0)
-        self._title(f, f"Willkommen bei {APP_NAME}",
-                    "Der Assistent installiert Schach-Overlay auf diesem Computer. "
-                    "Es werden keine Administratorrechte benötigt.")
+        self._title(f, f"Welcome to {APP_NAME}",
+                    f"This wizard installs {APP_NAME} on this computer. "
+                    "No administrator rights are needed.")
         for icon, head, text in (
-                ("♟", "Brett erkennen", "Liest das Brett deines Offline-Schachprogramms per Bildschirmaufnahme."),
-                ("⚡", "Stockfish-Analyse", "Bester Zug als grüne Markierung, Bewertung und Hauptvariante."),
-                ("⏱", "Auch mitten in der Partie", "Stellung übernehmen, gedrehte Bretter, Status-Overlay.")):
+                ("♟", "Board recognition", "Reads the board of your offline chess program from the screen."),
+                ("⚡", "Stockfish analysis", "Best move as a green highlight, evaluation and main line."),
+                ("⏱", "Works mid-game too", "Take over a running position, flipped boards, status overlay.")):
             card = ctk.CTkFrame(f, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
             card.pack(fill="x", pady=5)
             ctk.CTkLabel(card, text=icon, font=ctk.CTkFont(size=22), text_color=GREEN, width=44
@@ -478,34 +508,34 @@ class Wizard(ctk.CTk):
             col.pack(side="left", fill="x", expand=True, pady=8)
             ctk.CTkLabel(col, text=head, font=ctk.CTkFont(size=13, weight="bold"), anchor="w").pack(fill="x")
             ctk.CTkLabel(col, text=text, font=ctk.CTkFont(size=12), text_color=MUTED, anchor="w").pack(fill="x")
-        self._nav("Weiter  →", lambda: self.show_page(self.page_options()))
+        self._nav("Next  →", lambda: self.show_page(self.page_options()))
         return f
 
     def page_options(self):
         self.set_step(1)
         f = ctk.CTkFrame(self.host, fg_color=BG, corner_radius=0)
-        self._title(f, "Optionen", "Wähle den Zielordner und was eingerichtet werden soll.")
-        ctk.CTkLabel(f, text="ZIELORDNER", text_color=MUTED, font=ctk.CTkFont(size=11, weight="bold"),
+        self._title(f, "Options", "Choose the target folder and what should be set up.")
+        ctk.CTkLabel(f, text="TARGET FOLDER", text_color=MUTED, font=ctk.CTkFont(size=11, weight="bold"),
                      anchor="w").pack(fill="x")
         row = ctk.CTkFrame(f, fg_color="transparent")
         row.pack(fill="x", pady=(4, 14))
         ctk.CTkEntry(row, textvariable=self.target, height=36, border_color=BORDER, fg_color=CARD
                      ).pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(row, text="Ändern …", width=90, height=36, fg_color=CARD, hover_color="#262b36",
+        ctk.CTkButton(row, text="Change …", width=90, height=36, fg_color=CARD, hover_color="#262b36",
                       command=self.browse).pack(side="left", padx=(8, 0))
         card = ctk.CTkFrame(f, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
         card.pack(fill="x")
-        for var, text in ((self.opt_desktop, "Verknüpfung auf dem Desktop"),
-                          (self.opt_start, "Eintrag im Startmenü"),
-                          (self.opt_sf, "Stockfish-Engine mitinstallieren (empfohlen, GPLv3)"),
-                          (self.opt_launch, "Schach-Overlay nach der Installation starten")):
+        for var, text in ((self.opt_desktop, "Desktop shortcut"),
+                          (self.opt_start, "Start menu entry"),
+                          (self.opt_sf, "Install the Stockfish engine (recommended, GPLv3)"),
+                          (self.opt_launch, f"Launch {APP_NAME} after installing")):
             ctk.CTkCheckBox(card, text=text, variable=var, fg_color=GREEN_DARK, hover_color="#15803d",
                             border_color="#4b5263", font=ctk.CTkFont(size=13)
                             ).pack(anchor="w", padx=16, pady=7)
         size_mb = self.payload_size() / 1e6
-        ctk.CTkLabel(f, text=f"Benötigter Speicher: ca. {size_mb:.0f} MB", text_color=MUTED,
+        ctk.CTkLabel(f, text=f"Disk space required: about {size_mb:.0f} MB", text_color=MUTED,
                      font=ctk.CTkFont(size=12), anchor="w").pack(fill="x", pady=(10, 0))
-        self._nav("Installieren", self.start_install, back_cmd=lambda: self.show_page(self.page_welcome()))
+        self._nav("Install", self.start_install, back_cmd=lambda: self.show_page(self.page_welcome()))
         return f
 
     def payload_size(self) -> int:
@@ -517,7 +547,7 @@ class Wizard(ctk.CTk):
             return 0
 
     def browse(self) -> None:
-        d = filedialog.askdirectory(title="Zielordner wählen", initialdir=os.path.dirname(self.target.get()))
+        d = filedialog.askdirectory(title="Choose the target folder", initialdir=os.path.dirname(self.target.get()))
         if d:
             d = os.path.normpath(d)
             if os.path.basename(d) != APP_NAME:
@@ -532,7 +562,7 @@ class Wizard(ctk.CTk):
         self.bar.pack(fill="x", pady=(10, 6))
         row = ctk.CTkFrame(f, fg_color="transparent")
         row.pack(fill="x")
-        self.prog_text = ctk.CTkLabel(row, text="Starte …", text_color=MUTED, font=ctk.CTkFont(size=12),
+        self.prog_text = ctk.CTkLabel(row, text="Starting …", text_color=MUTED, font=ctk.CTkFont(size=12),
                                       anchor="w")
         self.prog_text.pack(side="left", fill="x", expand=True)
         self.prog_pct = ctk.CTkLabel(row, text="0 %", text_color=TEXT, font=ctk.CTkFont(size=12, weight="bold"))
@@ -540,13 +570,13 @@ class Wizard(ctk.CTk):
         self.shimmer = tk.Canvas(f, height=6, highlightthickness=0, bg=BG)
         self.shimmer.pack(fill="x", pady=(18, 0))
         self.btn_back.pack_forget()
-        self.btn_next.configure(state="disabled", text="Bitte warten …")
+        self.btn_next.configure(state="disabled", text="Please wait …")
         return f
 
     def start_install(self) -> None:
         target = os.path.normpath(self.target.get().strip())
         self.set_step(2)
-        self.show_page(self.page_progress("Installation läuft", f"Schach-Overlay wird nach\n{target} installiert."))
+        self.show_page(self.page_progress("Installing", f"{APP_NAME} is being installed to\n{target}"))
         args = (target, self.opt_desktop.get(), self.opt_start.get(), self.opt_sf.get())
         self._run(lambda rep: install(*args, rep), self.page_install_done)
 
@@ -554,10 +584,10 @@ class Wizard(ctk.CTk):
         self.set_step(3)
         f = ctk.CTkFrame(self.host, fg_color=BG, corner_radius=0)
         self._check_anim(f)
-        self._title(f, "Installation abgeschlossen",
-                    "Schach-Overlay ist bereit. Kalibriere beim ersten Start das Brett deines "
-                    "Schachprogramms – danach kannst du jederzeit, auch mitten in einer Partie, starten.")
-        self._nav("Fertig", self.finish)
+        self._title(f, "Installation complete",
+                    f"{APP_NAME} is ready. On first launch, calibrate the board of your chess "
+                    "program – after that you can start any time, even in the middle of a game.")
+        self._nav("Finish", self.finish)
         self.btn_cancel.pack_forget()
         return f
 
@@ -568,24 +598,24 @@ class Wizard(ctk.CTk):
                 subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
         self.close()
 
-    # ---------- Seiten: Deinstallation ----------
+    # ---------- Pages: uninstall ----------
     def page_uninstall(self):
         self.set_step(0)
         f = ctk.CTkFrame(self.host, fg_color=BG, corner_radius=0)
-        self._title(f, f"{APP_NAME} entfernen", f"Das Programm wird aus\n{self.target.get()}\nentfernt.")
+        self._title(f, f"Remove {APP_NAME}", f"The program will be removed from\n{self.target.get()}")
         card = ctk.CTkFrame(f, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
         card.pack(fill="x")
-        ctk.CTkCheckBox(card, text="Einstellungen und Kalibrierung behalten", variable=self.opt_keep,
+        ctk.CTkCheckBox(card, text="Keep settings and calibration", variable=self.opt_keep,
                         fg_color=GREEN_DARK, hover_color="#15803d", border_color="#4b5263",
                         font=ctk.CTkFont(size=13)).pack(anchor="w", padx=16, pady=(12, 2))
-        ctk.CTkLabel(card, text=f"liegen in {DATA_DIR}", text_color=MUTED, font=ctk.CTkFont(size=11)
+        ctk.CTkLabel(card, text=f"stored in {DATA_DIR}", text_color=MUTED, font=ctk.CTkFont(size=11)
                      ).pack(anchor="w", padx=46, pady=(0, 12))
-        self._nav("Deinstallieren", self.start_uninstall, next_color="#dc2626")
+        self._nav("Uninstall", self.start_uninstall, next_color="#dc2626")
         return f
 
     def start_uninstall(self) -> None:
         self.set_step(1)
-        self.show_page(self.page_progress("Wird entfernt", "Einen Moment …"))
+        self.show_page(self.page_progress("Removing", "One moment …"))
         args = (os.path.normpath(self.target.get()), self.opt_keep.get())
         self._run(lambda rep: uninstall(*args, rep), self.page_uninstall_done)
 
@@ -593,12 +623,12 @@ class Wizard(ctk.CTk):
         self.set_step(2)
         f = ctk.CTkFrame(self.host, fg_color=BG, corner_radius=0)
         self._check_anim(f)
-        self._title(f, "Deinstallation abgeschlossen", f"{APP_NAME} wurde entfernt. Danke fürs Ausprobieren!")
-        self._nav("Schließen", self.close)
+        self._title(f, "Uninstall complete", f"{APP_NAME} has been removed. Thanks for trying it!")
+        self._nav("Close", self.close)
         self.btn_cancel.pack_forget()
         return f
 
-    # ---------- Hintergrundarbeit ----------
+    # ---------- Background work ----------
     def _run(self, job, done_page) -> None:
         self.busy = True
         self.progress_shown = self.progress_target = 0.0
@@ -609,7 +639,7 @@ class Wizard(ctk.CTk):
                 self.events.put(("ok",))
             except AppRunning as e:
                 self.events.put(("retry", str(e)))
-            except Exception as e:   # noqa: BLE001 - dem Benutzer anzeigen
+            except Exception as e:   # noqa: BLE001 - show it to the user
                 self.events.put(("err", f"{type(e).__name__}: {e}"))
         self._done_page = done_page
         self._job = job
@@ -632,7 +662,7 @@ class Wizard(ctk.CTk):
                     self.busy = False
                     self.prog_text.configure(text=ev[1], text_color=AMBER if ev[0] == "retry" else RED)
                     self.bar.configure(progress_color=AMBER if ev[0] == "retry" else RED)
-                    self.btn_next.configure(state="normal", text="Erneut versuchen",
+                    self.btn_next.configure(state="normal", text="Try again",
                                             command=lambda: self._retry())
                     return
         except queue.Empty:
@@ -646,7 +676,7 @@ class Wizard(ctk.CTk):
         self.progress_shown += (self.progress_target - self.progress_shown) * 0.18
         self.bar.set(self.progress_shown)
         self.prog_pct.configure(text=f"{int(self.progress_shown * 100 + 0.5)} %")
-        # wandernder Lichtstreifen unter dem Balken
+        # moving light streak below the bar
         c = self.shimmer
         w = max(1, c.winfo_width())
         x = (time.perf_counter() * 260) % (w + 160) - 80
@@ -670,11 +700,11 @@ class Wizard(ctk.CTk):
     def _retry(self) -> None:
         self.bar.configure(progress_color=GREEN)
         self.prog_text.configure(text_color=MUTED)
-        self.btn_next.configure(state="disabled", text="Bitte warten …")
+        self.btn_next.configure(state="disabled", text="Please wait …")
         self._run(self._job, self._done_page)
 
     def _check_anim(self, parent) -> None:
-        """Gruener Kreis, in den ein Haken gezeichnet wird."""
+        """Green circle into which a check mark is drawn."""
         s = self.scale()
         size = int(72 * s)
         c = tk.Canvas(parent, width=size, height=size, highlightthickness=0, bg=BG)
@@ -698,7 +728,7 @@ class Wizard(ctk.CTk):
                 c.coords(line, x0, y0, x1, y1, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
         self._tween(900, step)
 
-    # ---------- Schliessen ----------
+    # ---------- Closing ----------
     def on_cancel(self) -> None:
         if self.busy:
             return
@@ -712,11 +742,11 @@ class Wizard(ctk.CTk):
 
 # ---------------------------------------------------------------------------
 def relaunch_from_temp(args: list[str]) -> bool:
-    """Der Deinstaller kann sich nicht selbst loeschen, solange er laeuft:
-    deshalb startet er eine Kopie aus %TEMP% und beendet sich."""
+    """The uninstaller cannot delete itself while it runs, so it starts a
+    copy from %TEMP% and exits."""
     if not FROZEN:
         return False
-    copy = os.path.join(tempfile.gettempdir(), f"SchachOverlay-Uninstall-{os.getpid()}.exe")
+    copy = os.path.join(tempfile.gettempdir(), f"ChessOverlay-Uninstall-{os.getpid()}.exe")
     shutil.copy2(sys.executable, copy)
     subprocess.Popen([copy, *args, "--from-temp", sys.executable], close_fds=True)
     return True
@@ -734,7 +764,7 @@ def main() -> int:
     ap.add_argument("--silent", action="store_true")
     ap.add_argument("--dir")
     ap.add_argument("--from-temp")
-    ap.add_argument("--no-shortcuts", action="store_true", help="nur mit --silent")
+    ap.add_argument("--no-shortcuts", action="store_true", help="only with --silent")
     a = ap.parse_args()
     uninstall_mode = a.uninstall or os.path.basename(sys.executable).lower() == UNINST_EXE.lower()
 

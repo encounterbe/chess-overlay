@@ -10,10 +10,10 @@ dist/
 release/
 installer/payload.zip
 
-# Stockfish (wird beim Build geladen bzw. lokal abgelegt, GPLv3)
+# Stockfish (downloaded during the build or placed locally, GPLv3)
 stockfish/
 stockfish*.exe
 
-# Lokales
+# Local
 *.log
 .claude/

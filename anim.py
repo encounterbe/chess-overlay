@@ -1,8 +1,8 @@
-"""Kleine Animationshilfen fuer tkinter (ohne Zusatzpakete).
+"""Small animation helpers for tkinter (no extra packages).
 
-tween() ruft eine Funktion mit t = 0..1 auf, verteilt ueber `ms` Millisekunden
-(ca. 60 Bilder pro Sekunde). Laeuft fuer denselben Schluessel schon eine
-Animation, wird sie abgebrochen - so ueberlagern sich keine Animationen.
+tween() calls a function with t = 0..1 spread over `ms` milliseconds
+(about 60 frames per second). If an animation with the same key is already
+running it is cancelled first, so animations never pile up.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import math
 import time
 
 FRAME_MS = 16
-_running: dict[str, str] = {}   # Schluessel -> after-id
+_running: dict[str, str] = {}   # key -> after id
 
 
 def ease_out_cubic(t: float) -> float:
@@ -52,7 +52,7 @@ def cancel(widget, key: str) -> None:
 
 
 def tween(widget, key: str, ms: int, step, ease=ease_out_cubic, done=None) -> None:
-    """step(e) wird mit dem geglaetteten Fortschritt e aufgerufen."""
+    """step(e) is called with the eased progress e."""
     cancel(widget, key)
     t0 = time.perf_counter()
 
@@ -60,7 +60,7 @@ def tween(widget, key: str, ms: int, step, ease=ease_out_cubic, done=None) -> No
         t = min(1.0, (time.perf_counter() - t0) * 1000 / ms)
         try:
             step(ease(t))
-        except Exception:      # Widget wurde inzwischen zerstoert
+        except Exception:      # the widget was destroyed in the meantime
             _running.pop(key, None)
             return
         if t < 1.0:

@@ -1,16 +1,16 @@
-"""Verfolgt die Partie: aus erkannten Stellungen werden legale Zuege rekonstruiert.
+"""Follows the game: legal moves are reconstructed from recognized positions.
 
-Warum nicht einfach jedes Bild in eine FEN umwandeln? Weil man am Bild nicht
-sieht, wer am Zug ist, ob noch rochiert werden darf oder ob en passant
-moeglich ist. Deshalb wird intern ein chess.Board mitgefuehrt und bei jeder
-Aenderung der legale Zug gesucht, der zur neuen Stellung passt.
+Why not just turn every frame into a FEN? Because a picture does not show
+whose turn it is, whether castling is still allowed or whether en passant is
+possible. So a chess.Board is kept internally, and on every change we look for
+the legal move that leads to the new position.
 
-Verglichen wird nur "leer / weiss / schwarz" pro Feld - das ist sehr robust.
-Der Figurentyp wird nur bei Umwandlungen (Dame/Turm/...) zum Unterscheiden genutzt.
+Only "empty / white / black" is compared per square, which is very robust.
+The piece type is only used to tell promotions (queen/rook/...) apart.
 
-Einstieg in eine laufende Partie: board_from_observed() baut aus einer erkannten
-Stellung ein Brett. Zugrecht kommt vom Benutzer (oder aus einem Schach),
-Rochaderechte werden aus der Stellung von Koenig und Tuermen geschaetzt.
+Joining a game in progress: board_from_observed() builds a board from a
+recognized position. The side to move comes from the user (or from a check),
+castling rights are guessed from where the kings and rooks stand.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def type_mismatch(a: dict[int, str], b: dict[int, str]) -> int:
 
 
 def guess_castling(board: chess.Board) -> None:
-    """Rochaderechte: nur wenn Koenig und Turm noch auf ihren Grundfeldern stehen."""
+    """Castling rights: only if king and rook are still on their home squares."""
     rights = ""
     for color, k_sq, (r_k, r_q), (fk, fq) in (
             (chess.WHITE, chess.E1, (chess.H1, chess.A1), ("K", "Q")),
@@ -54,7 +54,7 @@ def guess_castling(board: chess.Board) -> None:
 
 
 def guess_turn(observed: dict[int, str]) -> bool | None:
-    """Steht genau eine Seite im Schach, ist sie am Zug. Sonst: unbekannt (None)."""
+    """If exactly one side is in check, that side is to move. Otherwise unknown (None)."""
     in_check = []
     for color in (chess.WHITE, chess.BLACK):
         b = board_from_observed(observed, color, castling=False)
@@ -77,38 +77,38 @@ def board_from_observed(observed: dict[int, str], turn: bool,
 def explain_invalid(board: chess.Board) -> str:
     st = board.status()
     if st & chess.STATUS_NO_WHITE_KING or st & chess.STATUS_TOO_MANY_KINGS or st & chess.STATUS_NO_BLACK_KING:
-        return "Könige nicht eindeutig erkannt"
+        return "kings not recognized clearly"
     if st & chess.STATUS_OPPOSITE_CHECK:
-        return "Die Seite, die nicht am Zug ist, steht im Schach – Zugrecht falsch?"
+        return "the side not to move is in check – wrong side to move?"
     if st & chess.STATUS_PAWNS_ON_BACKRANK:
-        return "Bauer auf der Grundreihe erkannt"
+        return "pawn detected on a back rank"
     if st & (chess.STATUS_TOO_MANY_WHITE_PIECES | chess.STATUS_TOO_MANY_BLACK_PIECES
              | chess.STATUS_TOO_MANY_WHITE_PAWNS | chess.STATUS_TOO_MANY_BLACK_PAWNS):
-        return "Zu viele Figuren erkannt"
-    return "Stellung ist ungültig"
+        return "too many pieces detected"
+    return "position is invalid"
 
 
 class GameTracker:
     def __init__(self) -> None:
         self.board = chess.Board()
-        self.joined_midgame = False   # Partie nicht aus der Grundstellung verfolgt
+        self.joined_midgame = False   # game was not followed from the start position
 
     def reset(self) -> None:
         self.board = chess.Board()
         self.joined_midgame = False
 
     def set_board(self, board: chess.Board) -> None:
-        """Laufende Partie uebernehmen (aus Erkennung oder FEN)."""
+        """Take over a game in progress (from recognition or a FEN)."""
         self.board = board.copy(stack=False)
         self.joined_midgame = self.board.fen() != chess.STARTING_FEN
 
     def start_board(self) -> chess.Board:
-        """Ausgangsstellung fuer Zugliste / PGN."""
+        """Starting position for the move list / PGN."""
         return self.board.root()
 
     def update(self, observed: dict[int, str]) -> str:
-        """Gleicht die beobachtete Stellung ab.
-        Rueckgabe: 'same', 'move', 'reset' oder 'desync'."""
+        """Matches the observed position against the game.
+        Returns 'same', 'move', 'reset' or 'desync'."""
         current = placement(self.board)
         if color_mismatch(current, observed) == 0:
             return "same"
@@ -117,13 +117,13 @@ class GameTracker:
             self.reset()
             return "reset"
 
-        # 1 Halbzug
+        # one ply
         best = self._best_match(self.board, observed)
         if best is not None:
             self.board.push(best)
             return "move"
 
-        # 2 Halbzuege (falls ein Bild verpasst wurde)
+        # two plies (in case a frame was missed)
         for m1 in list(self.board.legal_moves):
             self.board.push(m1)
             m2 = self._best_match(self.board, observed)
@@ -134,9 +134,9 @@ class GameTracker:
         return "desync"
 
     def resync(self, observed: dict[int, str], prefer_turn: bool | None = None) -> chess.Board | None:
-        """Nach 'desync': Stellung neu aus dem Bild aufbauen. Das Zugrecht wird
-        aus einem Schach geraten, sonst gilt prefer_turn (z. B. die eigene Seite),
-        sonst wechselt es gegenueber dem letzten bekannten Stand."""
+        """After 'desync': rebuild the position from the image. The side to move
+        is guessed from a check, otherwise prefer_turn is used (e.g. your own
+        side), otherwise it flips relative to the last known state."""
         turn = guess_turn(observed)
         if turn is None:
             turn = prefer_turn if prefer_turn is not None else not self.board.turn

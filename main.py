@@ -1,11 +1,11 @@
-"""Schach-Overlay - Darkmode-Oberflaeche.
+"""Chess Overlay - dark mode UI.
 
-Erkennt ein Schachbrett auf dem Bildschirm, verfolgt die Partie und zeigt den
-Stockfish-Vorschlag als gruene Markierung direkt ueber dem Brett.
-Nur fuer lokale/offline Schachprogramme (siehe winapi.online_block_reason).
+Detects a chess board on the screen, follows the game and shows Stockfish's
+suggestion as a green highlight right on top of the board.
+Only for local/offline chess programs (see winapi.online_block_reason).
 
-Neu: Einstieg in eine laufende Partie (Stellung vom Bildschirm oder per FEN),
-automatische Neusynchronisation, Animationen und ein kleines Status-Overlay (HUD).
+Also: joining a game in progress (position from the screen or a FEN),
+automatic resync, animations and a small status overlay (HUD).
 
     python main.py
 """
@@ -16,6 +16,7 @@ import json
 import math
 import os
 import queue
+import shutil
 import sys
 import time
 import tkinter as tk
@@ -23,7 +24,7 @@ from tkinter import filedialog
 
 import winapi
 
-winapi.enable_dpi_awareness()   # vor dem ersten Fenster!
+winapi.enable_dpi_awareness()   # before the first window!
 
 import chess
 import chess.pgn
@@ -35,7 +36,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageTk
 
 import anim
 from engine import EngineWorker
-from version import APP_VERSION
+from version import APP_NAME, APP_VERSION
 from hud import StatusHUD
 from hud import H as HUD_H
 from hud import W as HUD_W
@@ -43,10 +44,9 @@ from tracker import (START_PLACEMENT, GameTracker, board_from_observed, color_mi
                      explain_invalid, guess_turn)
 from vision import PieceClassifier, square_to_screen
 
-APP_NAME = "Schach-Overlay"
 POLL_MS = 150
 PREVIEW = 440
-DESYNC_FRAMES = 8          # so viele stabile Bilder Desync -> automatisch neu synchronisieren
+DESYNC_FRAMES = 8          # this many stable desync frames -> resync automatically
 TRANSPARENT = "#ff00ff"
 GREEN = "#22c55e"
 GREEN_DARK = "#16a34a"
@@ -65,16 +65,22 @@ TEXT = "#e5e7eb"
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
-DATA_DIR = os.path.join(os.environ.get("APPDATA", APP_DIR), "SchachOverlay")
+DATA_DIR = os.path.join(os.environ.get("APPDATA", APP_DIR), "ChessOverlay")
+LEGACY_DATA_DIR = os.path.join(os.environ.get("APPDATA", APP_DIR), "SchachOverlay")   # up to 1.1.0
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 CALIB_FILE = os.path.join(DATA_DIR, "calibration.npz")
 
-SIDE_OPTIONS = ["Auto", "Weiß", "Schwarz", "Beide"]
-TURN_OPTIONS = ["Auto", "Weiß", "Schwarz"]
+SIDE_OPTIONS = ["Auto", "White", "Black", "Both"]
+TURN_OPTIONS = ["Auto", "White", "Black"]
+
+# settings files written by version 1.1.0 and older used German keys/values
+LEGACY_KEYS = {"zeit": "think_time", "staerke": "skill", "seite": "side",
+               "deckkraft": "opacity", "am_zug": "to_move", "animationen": "animations"}
+LEGACY_VALUES = {"Weiß": "White", "Schwarz": "Black", "Beide": "Both"}
 
 
 # ---------------------------------------------------------------------------
-# Hilfsfunktionen
+# Helpers
 # ---------------------------------------------------------------------------
 def find_stockfish() -> str:
     for pattern in ("stockfish*.exe", "stockfish*/stockfish*.exe", "stockfish*/*/stockfish*.exe"):
@@ -85,15 +91,31 @@ def find_stockfish() -> str:
     return which("stockfish") or ""
 
 
+def migrate_legacy_data() -> None:
+    """Copy settings and calibration from the old German-named folder once."""
+    if os.path.isdir(DATA_DIR) or not os.path.isdir(LEGACY_DATA_DIR):
+        return
+    try:
+        shutil.copytree(LEGACY_DATA_DIR, DATA_DIR)
+    except OSError:
+        pass
+
+
 def load_config() -> dict:
-    cfg = {"stockfish": "", "monitor": 1, "zeit": 0.5, "staerke": 20,
-           "seite": "Auto", "deckkraft": 0.6, "am_zug": "Auto", "auto_sync": True,
-           "hud": True, "hud_pos": None, "animationen": True}
+    cfg = {"stockfish": "", "monitor": 1, "think_time": 0.5, "skill": 20,
+           "side": "Auto", "opacity": 0.6, "to_move": "Auto", "auto_sync": True,
+           "hud": True, "hud_pos": None, "animations": True}
+    migrate_legacy_data()
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+            stored = json.load(f)
     except (OSError, ValueError):
-        pass
+        stored = {}
+    for old, new in LEGACY_KEYS.items():
+        if old in stored:
+            value = stored.pop(old)
+            stored.setdefault(new, LEGACY_VALUES.get(value, value) if isinstance(value, str) else value)
+    cfg.update(stored)
     if not cfg["stockfish"] or not os.path.isfile(cfg["stockfish"]):
         cfg["stockfish"] = find_stockfish()
     return cfg
@@ -138,20 +160,20 @@ def placeholder(text: str, sub: str = "") -> Image.Image:
 
 
 def eval_info(score, turn: bool) -> tuple[str, str, float]:
-    """(Kurztext, Langtext, Anteil Weiss 0..1)"""
+    """(short text, long text, White's share 0..1)"""
     pov, white = score.pov(turn), score.white()
     if pov.is_mate():
         m = pov.mate()
         short = f"#{'' if white.mate() > 0 else '-'}{abs(m)}"
-        long = f"Matt in {abs(m)}" if m > 0 else f"Wird matt in {abs(m)}"
+        long = f"Mate in {abs(m)}" if m > 0 else f"Gets mated in {abs(m)}"
         return short, long, 1.0 if white.mate() > 0 else 0.0
     cp = white.score()
-    return f"{cp / 100:+.2f}", f"{cp / 100:+.2f} (aus Sicht von Weiß)", 1 / (1 + math.exp(-cp / 250))
+    return f"{cp / 100:+.2f}", f"{cp / 100:+.2f} (from White's view)", 1 / (1 + math.exp(-cp / 250))
 
 
 def select_region(root, monitor: dict, screenshot: np.ndarray, hint: str):
-    """Vollbildfenster auf dem gewaehlten Monitor mit eingefrorenem Screenshot.
-    Rueckgabe: ((x, y, w, h) absolut, Ausschnitt als BGR) oder None."""
+    """Full-screen window on the chosen monitor showing a frozen screenshot.
+    Returns ((x, y, w, h) in absolute pixels, crop as BGR) or None."""
     L, T, W, H = monitor["left"], monitor["top"], monitor["width"], monitor["height"]
     rgb = Image.fromarray(screenshot[:, :, ::-1])
     dark = ImageEnhance.Brightness(rgb).enhance(0.4)
@@ -167,8 +189,8 @@ def select_region(root, monitor: dict, screenshot: np.ndarray, hint: str):
     canvas.create_image(0, 0, image=bg_img, anchor="nw")
     canvas.create_rectangle(W // 2 - 380, 30, W // 2 + 380, 104, fill=BG, outline=GREEN, width=2)
     canvas.create_text(W // 2, 54, fill="white", font=("Segoe UI", 16, "bold"),
-                       text="Rahmen genau um das Schachbrett ziehen")
-    canvas.create_text(W // 2, 84, fill=MUTED, font=("Segoe UI", 11), text=hint + "  ·  Esc = Abbrechen")
+                       text="Drag a frame exactly around the chess board")
+    canvas.create_text(W // 2, 84, fill=MUTED, font=("Segoe UI", 11), text=hint + "  ·  Esc = cancel")
     size_txt = canvas.create_text(0, 0, text="", fill=GREEN, font=("Segoe UI", 10, "bold"), anchor="sw")
     st = {"start": None, "rect": None, "bright": None, "img": None, "result": None}
     anim.tween(win, "select-fade", 180, lambda e: win.attributes("-alpha", e))
@@ -185,7 +207,7 @@ def select_region(root, monitor: dict, screenshot: np.ndarray, hint: str):
         canvas.coords(st["rect"], x0, y0, e.x, e.y)
         canvas.coords(size_txt, x, y - 6)
         canvas.itemconfigure(size_txt, text=f"{x1 - x} × {y1 - y} px")
-        if x1 - x > 4 and y1 - y > 4:   # Auswahl hell zeigen
+        if x1 - x > 4 and y1 - y > 4:   # show the selection brightly
             st["img"] = ImageTk.PhotoImage(rgb.crop((x, y, x1, y1)))
             if st["bright"]:
                 canvas.delete(st["bright"])
@@ -214,7 +236,7 @@ def select_region(root, monitor: dict, screenshot: np.ndarray, hint: str):
 
 
 # ---------------------------------------------------------------------------
-# Oberflaeche
+# User interface
 # ---------------------------------------------------------------------------
 class App(ctk.CTk):
     def __init__(self) -> None:
@@ -243,7 +265,7 @@ class App(ctk.CTk):
         self.running = False
         self.last_obs, self.stable = None, 0
         self.hint = None            # (fen, move)
-        self.need_join = False      # beim ersten stabilen Bild ggf. laufende Partie uebernehmen
+        self.need_join = False      # on the first stable frame, take over a running game if needed
         self.sync = "ok"            # ok | joined | desync
         self.block_reason = None
         self.loop_ms = 0.0
@@ -258,8 +280,8 @@ class App(ctk.CTk):
         self._build_sidebar()
         self._build_main()
         self._refresh_region_label()
-        self.set_preview(placeholder("Kein Brett ausgewählt", "Links „Brett auswählen“ klicken")
-                         if not self.clf else placeholder("Bereit", "Auf Start klicken – auch mitten in der Partie"))
+        self.set_preview(placeholder("No board selected", "Click “Select board” on the left")
+                         if not self.clf else placeholder("Ready", "Click Start – works mid-game too"))
         self.update_moves()
 
         self.hud = StatusHUD(self, on_toggle=self.toggle, on_hide=lambda: self.set_hud(False),
@@ -274,11 +296,11 @@ class App(ctk.CTk):
         self.after(POLL_MS, self.poll)
         self._pulse_status()
 
-    # ---------- Animationshilfe ----------
+    # ---------- Animation helper ----------
     def tween(self, key, ms, step, **kw) -> None:
-        anim.tween(self, key, ms if self.cfg["animationen"] else 1, step, **kw)
+        anim.tween(self, key, ms if self.cfg["animations"] else 1, step, **kw)
 
-    # ---------- Aufbau ----------
+    # ---------- Layout ----------
     def _section(self, parent, title: str, icon: str = ""):
         ctk.CTkLabel(parent, text=f"{icon}  {title.upper()}" if icon else title.upper(),
                      text_color=MUTED, font=ctk.CTkFont(size=11, weight="bold")
@@ -309,36 +331,36 @@ class App(ctk.CTk):
         t = ctk.CTkFrame(head, fg_color="transparent")
         t.pack(side="left", padx=10)
         ctk.CTkLabel(t, text=APP_NAME, font=ctk.CTkFont(size=20, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(t, text=f"Offline-Analyse mit Stockfish · v{APP_VERSION}", text_color=MUTED,
+        ctk.CTkLabel(t, text=f"Offline analysis with Stockfish · v{APP_VERSION}", text_color=MUTED,
                      font=ctk.CTkFont(size=12)).pack(anchor="w")
 
         # Engine
         card = self._section(side, "Engine", "⚙")
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=12, pady=(12, 4))
-        self.sf_entry = ctk.CTkEntry(row, placeholder_text="Pfad zu stockfish.exe", border_color="#2f3542")
+        self.sf_entry = ctk.CTkEntry(row, placeholder_text="Path to stockfish.exe", border_color="#2f3542")
         self.sf_entry.pack(side="left", fill="x", expand=True)
         if self.cfg["stockfish"]:
             self.sf_entry.insert(0, self.cfg["stockfish"])
         self._button(row, "…", self.browse_stockfish, width=36).pack(side="left", padx=(6, 0))
-        self.engine_label = ctk.CTkLabel(card, text="Noch nicht gestartet", text_color=MUTED,
+        self.engine_label = ctk.CTkLabel(card, text="Not started yet", text_color=MUTED,
                                          font=ctk.CTkFont(size=11))
         self.engine_label.pack(anchor="w", padx=14)
         self.time_label = ctk.CTkLabel(card, text="")
         self.time_label.pack(anchor="w", padx=14, pady=(6, 0))
         self.time_slider = self._slider(card, 0.1, 5.0, 49, self.on_time)
-        self.time_slider.set(self.cfg["zeit"])
+        self.time_slider.set(self.cfg["think_time"])
         self.time_slider.pack(fill="x", padx=12)
         self.skill_label = ctk.CTkLabel(card, text="")
         self.skill_label.pack(anchor="w", padx=14, pady=(8, 0))
         self.skill_slider = self._slider(card, 0, 20, 20, self.on_skill)
-        self.skill_slider.set(self.cfg["staerke"])
+        self.skill_slider.set(self.cfg["skill"])
         self.skill_slider.pack(fill="x", padx=12, pady=(0, 14))
-        self.on_time(self.cfg["zeit"], save=False)
-        self.on_skill(self.cfg["staerke"], save=False)
+        self.on_time(self.cfg["think_time"], save=False)
+        self.on_skill(self.cfg["skill"], save=False)
 
-        # Bildschirm
-        card = self._section(side, "Bildschirm", "🖥")
+        # Screen
+        card = self._section(side, "Screen", "🖥")
         names = [f"Monitor {i + 1}  ·  {m['width']}×{m['height']}" for i, m in enumerate(self.monitors)]
         self.monitor_names = names
         idx = min(max(int(self.cfg["monitor"]), 1), len(names)) - 1
@@ -347,60 +369,60 @@ class App(ctk.CTk):
                                               button_hover_color="#414857")
         self.monitor_menu.set(names[idx])
         self.monitor_menu.pack(fill="x", padx=12, pady=(12, 8))
-        self._button(card, "⬚  Brett auswählen & kalibrieren", self.calibrate).pack(fill="x", padx=12)
+        self._button(card, "⬚  Select board & calibrate", self.calibrate).pack(fill="x", padx=12)
         self.region_label = ctk.CTkLabel(card, text="", text_color=MUTED, font=ctk.CTkFont(size=11),
                                          justify="left")
         self.region_label.pack(anchor="w", padx=14, pady=(4, 12))
 
-        # Laufende Partie
-        card = self._section(side, "Laufende Partie", "⏱")
-        ctk.CTkLabel(card, text="Wer ist am Zug?", font=ctk.CTkFont(size=12)
+        # Game in progress
+        card = self._section(side, "Game in progress", "⏱")
+        ctk.CTkLabel(card, text="Who is to move?", font=ctk.CTkFont(size=12)
                      ).pack(anchor="w", padx=14, pady=(10, 4))
         self.turn_seg = ctk.CTkSegmentedButton(card, values=TURN_OPTIONS, command=self.on_turn_opt,
                                                selected_color=GREEN_DARK, selected_hover_color=GREEN_DARK)
-        self.turn_seg.set(self.cfg["am_zug"] if self.cfg["am_zug"] in TURN_OPTIONS else "Auto")
+        self.turn_seg.set(self.cfg["to_move"] if self.cfg["to_move"] in TURN_OPTIONS else "Auto")
         self.turn_seg.pack(fill="x", padx=12)
-        ctk.CTkLabel(card, text="Auto: Schach erkennen, sonst deine Seite",
+        ctk.CTkLabel(card, text="Auto: detect a check, otherwise your side",
                      text_color=MUTED, font=ctk.CTkFont(size=10)).pack(anchor="w", padx=14)
-        self._button(card, "📷  Stellung übernehmen  (F10)", self.join_from_screen,
+        self._button(card, "📷  Take over position  (F10)", self.join_from_screen,
                      fg_color=GREEN_DARK, hover_color="#15803d").pack(fill="x", padx=12, pady=(8, 8))
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=12)
-        self.fen_entry = ctk.CTkEntry(row, placeholder_text="FEN einfügen (optional)",
+        self.fen_entry = ctk.CTkEntry(row, placeholder_text="Paste a FEN (optional)",
                                       border_color="#2f3542", font=ctk.CTkFont(size=11))
         self.fen_entry.pack(side="left", fill="x", expand=True)
         self.fen_entry.bind("<Return>", lambda e: self.load_fen())
-        self._button(row, "Laden", self.load_fen, width=58).pack(side="left", padx=(6, 0))
-        self.sync_switch = ctk.CTkSwitch(card, text="Bei Desync automatisch neu einlesen",
+        self._button(row, "Load", self.load_fen, width=58).pack(side="left", padx=(6, 0))
+        self.sync_switch = ctk.CTkSwitch(card, text="Re-read automatically on desync",
                                          command=self.on_auto_sync, progress_color=GREEN_DARK,
                                          font=ctk.CTkFont(size=12))
         if self.cfg["auto_sync"]:
             self.sync_switch.select()
         self.sync_switch.pack(anchor="w", padx=14, pady=(10, 14))
 
-        # Anzeige
-        card = self._section(side, "Anzeige", "◐")
-        ctk.CTkLabel(card, text="Hinweise für", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=14, pady=(10, 4))
+        # Display
+        card = self._section(side, "Display", "◐")
+        ctk.CTkLabel(card, text="Hints for", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=14, pady=(10, 4))
         self.side_seg = ctk.CTkSegmentedButton(card, values=SIDE_OPTIONS, command=self.on_side,
                                                selected_color=GREEN_DARK,
                                                selected_hover_color=GREEN_DARK)
-        self.side_seg.set(self.cfg["seite"] if self.cfg["seite"] in SIDE_OPTIONS else "Auto")
+        self.side_seg.set(self.cfg["side"] if self.cfg["side"] in SIDE_OPTIONS else "Auto")
         self.side_seg.pack(fill="x", padx=12)
         self.alpha_label = ctk.CTkLabel(card, text="")
         self.alpha_label.pack(anchor="w", padx=14, pady=(8, 0))
         self.alpha_slider = self._slider(card, 0.2, 0.9, 14, self.on_alpha)
-        self.alpha_slider.set(self.cfg["deckkraft"])
+        self.alpha_slider.set(self.cfg["opacity"])
         self.alpha_slider.pack(fill="x", padx=12, pady=(0, 6))
-        self.on_alpha(self.cfg["deckkraft"], save=False)
-        self.hud_switch = ctk.CTkSwitch(card, text="Status-Overlay anzeigen  (F9)",
+        self.on_alpha(self.cfg["opacity"], save=False)
+        self.hud_switch = ctk.CTkSwitch(card, text="Show status overlay  (F9)",
                                         command=lambda: self.set_hud(bool(self.hud_switch.get())),
                                         progress_color=GREEN_DARK, font=ctk.CTkFont(size=12))
         if self.cfg["hud"]:
             self.hud_switch.select()
         self.hud_switch.pack(anchor="w", padx=14, pady=(6, 4))
-        self.anim_switch = ctk.CTkSwitch(card, text="Animationen", command=self.on_anim,
+        self.anim_switch = ctk.CTkSwitch(card, text="Animations", command=self.on_anim,
                                          progress_color=GREEN_DARK, font=ctk.CTkFont(size=12))
-        if self.cfg["animationen"]:
+        if self.cfg["animations"]:
             self.anim_switch.select()
         self.anim_switch.pack(anchor="w", padx=14, pady=(4, 14))
 
@@ -417,19 +439,19 @@ class App(ctk.CTk):
         main.rowconfigure(1, weight=1)
         self.main = main
 
-        # Kopfzeile: Status-Pille links, Check-Chips rechts
+        # header: status pill on the left, check chips on the right
         top = ctk.CTkFrame(main, fg_color="transparent")
         top.grid(row=0, column=0, sticky="ew")
         pill = ctk.CTkFrame(top, fg_color=CARD, corner_radius=18, border_width=1, border_color="#272c37")
         pill.pack(side="left")
         self.status_dot = ctk.CTkLabel(pill, text="●", text_color=MUTED, font=ctk.CTkFont(size=16))
         self.status_dot.pack(side="left", padx=(14, 0), pady=4)
-        self.status = ctk.CTkLabel(pill, text="Bereit", font=ctk.CTkFont(size=14))
+        self.status = ctk.CTkLabel(pill, text="Ready", font=ctk.CTkFont(size=14))
         self.status.pack(side="left", padx=(8, 16), pady=4)
         chips = ctk.CTkFrame(top, fg_color="transparent")
         chips.pack(side="right")
         self.chips = {}
-        for key in ("Engine", "Brett", "Sync", "Offline"):
+        for key in ("Engine", "Board", "Sync", "Offline"):
             lbl = ctk.CTkLabel(chips, text=f"● {key}", fg_color=CARD, corner_radius=12,
                                text_color=MUTED, font=ctk.CTkFont(size=12), width=84, height=28)
             lbl.pack(side="left", padx=(6, 0))
@@ -438,7 +460,7 @@ class App(ctk.CTk):
         body = ctk.CTkFrame(main, fg_color="transparent")
         body.grid(row=1, column=0, sticky="nsew", pady=(16, 0))
 
-        # Vorschau + Bewertungsbalken
+        # preview + evaluation bar
         board_card = ctk.CTkFrame(body, fg_color=CARD, corner_radius=16, border_width=1,
                                   border_color="#272c37")
         board_card.pack(side="left", anchor="n")
@@ -455,7 +477,7 @@ class App(ctk.CTk):
         self.preview = ctk.CTkLabel(board_card, text="")
         self.preview.pack(side="left", padx=(0, 14), pady=14)
 
-        # rechte Spalte
+        # right column
         info = ctk.CTkFrame(body, fg_color="transparent")
         info.pack(side="left", fill="both", expand=True, padx=(18, 0))
 
@@ -464,14 +486,14 @@ class App(ctk.CTk):
         self.sug_card = sug
         hdr = ctk.CTkFrame(sug, fg_color="transparent")
         hdr.pack(fill="x", padx=16, pady=(14, 0))
-        ctk.CTkLabel(hdr, text="BESTER ZUG", text_color=MUTED,
+        ctk.CTkLabel(hdr, text="BEST MOVE", text_color=MUTED,
                      font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
         self.turn_label = ctk.CTkLabel(hdr, text="", text_color=MUTED, font=ctk.CTkFont(size=11))
         self.turn_label.pack(side="right")
         self.best_label = ctk.CTkLabel(sug, text="—", text_color=MUTED,
                                        font=ctk.CTkFont(size=44, weight="bold"))
         self.best_label.pack(anchor="w", padx=16)
-        self.eval_label = ctk.CTkLabel(sug, text="Bewertung: —", text_color=MUTED,
+        self.eval_label = ctk.CTkLabel(sug, text="Evaluation: —", text_color=MUTED,
                                        font=ctk.CTkFont(size=13))
         self.eval_label.pack(anchor="w", padx=16)
         self.pv_label = ctk.CTkLabel(sug, text="", text_color="#6b7385", wraplength=330, justify="left",
@@ -480,12 +502,12 @@ class App(ctk.CTk):
 
         btns = ctk.CTkFrame(info, fg_color="transparent")
         btns.pack(fill="x", pady=12)
-        self._button(btns, "↺  Neue Partie", self.new_game).pack(side="left", fill="x", expand=True)
-        self._button(btns, "⧉  PGN kopieren", self.copy_pgn).pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self._button(btns, "↺  New game", self.new_game).pack(side="left", fill="x", expand=True)
+        self._button(btns, "⧉  Copy PGN", self.copy_pgn).pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         mh = ctk.CTkFrame(info, fg_color="transparent")
         mh.pack(fill="x", pady=(2, 4))
-        ctk.CTkLabel(mh, text="ZÜGE", text_color=MUTED, font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
+        ctk.CTkLabel(mh, text="MOVES", text_color=MUTED, font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
         self.moves_info = ctk.CTkLabel(mh, text="", text_color=MUTED, font=ctk.CTkFont(size=11))
         self.moves_info.pack(side="right")
         self.moves_box = ctk.CTkTextbox(info, fg_color=CARD, corner_radius=16, border_width=1,
@@ -497,7 +519,7 @@ class App(ctk.CTk):
         self.moves_box.tag_config("note", foreground=AMBER)
         self.moves_box.configure(state="disabled")
 
-        # Toast (unten rechts, gleitet herein)
+        # toast (bottom right, slides in)
         self.toast = ctk.CTkFrame(main, fg_color=CARD_HI, corner_radius=12, border_width=1,
                                   border_color="#343a47")
         self.toast_dot = ctk.CTkLabel(self.toast, text="●", text_color=GREEN, font=ctk.CTkFont(size=14))
@@ -505,10 +527,10 @@ class App(ctk.CTk):
         self.toast_lbl = ctk.CTkLabel(self.toast, text="", font=ctk.CTkFont(size=13))
         self.toast_lbl.pack(side="left", padx=(0, 16), pady=8)
 
-    # ---------- Einstellungen ----------
+    # ---------- Settings ----------
     def browse_stockfish(self) -> None:
-        path = filedialog.askopenfilename(title="stockfish.exe auswählen",
-                                          filetypes=[("Programme", "*.exe"), ("Alle Dateien", "*.*")])
+        path = filedialog.askopenfilename(title="Select stockfish.exe",
+                                          filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
         if path:
             self.sf_entry.delete(0, "end")
             self.sf_entry.insert(0, path)
@@ -517,8 +539,8 @@ class App(ctk.CTk):
 
     def on_time(self, v, save=True) -> None:
         v = round(float(v), 1)
-        self.time_label.configure(text=f"Bedenkzeit: {v:.1f} s")
-        self.cfg["zeit"] = v
+        self.time_label.configure(text=f"Think time: {v:.1f} s")
+        self.cfg["think_time"] = v
         if self.engine:
             self.engine.think_time = v
         if save:
@@ -526,8 +548,8 @@ class App(ctk.CTk):
 
     def on_skill(self, v, save=True) -> None:
         v = int(round(float(v)))
-        self.skill_label.configure(text=f"Spielstärke: {v} / 20" + ("  (maximal)" if v == 20 else ""))
-        self.cfg["staerke"] = v
+        self.skill_label.configure(text=f"Skill level: {v} / 20" + ("  (maximum)" if v == 20 else ""))
+        self.cfg["skill"] = v
         if self.engine:
             self.engine.set_skill(v)
         if save:
@@ -535,21 +557,21 @@ class App(ctk.CTk):
 
     def on_alpha(self, v, save=True) -> None:
         v = round(float(v), 2)
-        self.alpha_label.configure(text=f"Overlay-Deckkraft: {int(v * 100)} %")
-        self.cfg["deckkraft"] = v
+        self.alpha_label.configure(text=f"Overlay opacity: {int(v * 100)} %")
+        self.cfg["opacity"] = v
         if self.overlay is not None and self.hint:
             self.overlay.attributes("-alpha", v)
         if save:
             save_config(self.cfg)
 
     def on_side(self, v) -> None:
-        self.cfg["seite"] = v
+        self.cfg["side"] = v
         save_config(self.cfg)
         self.clear_hint()
         self.request_if_my_turn()
 
     def on_turn_opt(self, v) -> None:
-        self.cfg["am_zug"] = v
+        self.cfg["to_move"] = v
         save_config(self.cfg)
 
     def on_auto_sync(self) -> None:
@@ -557,7 +579,7 @@ class App(ctk.CTk):
         save_config(self.cfg)
 
     def on_anim(self) -> None:
-        self.cfg["animationen"] = bool(self.anim_switch.get())
+        self.cfg["animations"] = bool(self.anim_switch.get())
         save_config(self.cfg)
 
     def on_monitor(self, name) -> None:
@@ -567,27 +589,27 @@ class App(ctk.CTk):
     def _refresh_region_label(self) -> None:
         if self.clf and self.region:
             x, y, w, h = self.region
-            side = "Weiß" if self.clf.white_bottom else "Schwarz"
-            self.region_label.configure(text=f"✓ Brett {w}×{h} px bei ({x}, {y})\n   Unten: {side}",
+            side = "White" if self.clf.white_bottom else "Black"
+            self.region_label.configure(text=f"✓ Board {w}×{h} px at ({x}, {y})\n   Bottom: {side}",
                                         text_color=GREEN)
         else:
-            self.region_label.configure(text="Noch kein Brett kalibriert", text_color=MUTED)
+            self.region_label.configure(text="No board calibrated yet", text_color=MUTED)
 
-    # ---------- Status / Anzeige ----------
+    # ---------- Status / display ----------
     def set_status(self, text: str, color: str = MUTED) -> None:
         self.status.configure(text=text)
         self.status_color = color
         self.status_dot.configure(text_color=color)
 
     def _pulse_status(self) -> None:
-        """Statuspunkt 'atmet', solange das Programm laeuft."""
-        if self.running and self.cfg["animationen"]:
+        """The status dot 'breathes' while the program is running."""
+        if self.running and self.cfg["animations"]:
             k = 0.5 + 0.5 * math.sin(time.perf_counter() * 3)
             self.status_dot.configure(text_color=anim.lerp_color(CARD, self.status_color, 0.35 + 0.65 * k))
         self.after(60, self._pulse_status)
 
     def notify(self, text: str, color: str = GREEN) -> None:
-        """Kurze Einblendung unten rechts."""
+        """Short notification in the bottom right corner."""
         self.toast_lbl.configure(text=text)
         self.toast_dot.configure(text_color=color)
         if self._toast_id:
@@ -609,7 +631,7 @@ class App(ctk.CTk):
         self.preview.configure(image=self._preview_img)
 
     def animate_eval(self, frac: float, short: str) -> None:
-        """Bewertungsbalken gleitet zum neuen Wert."""
+        """The evaluation bar glides to the new value."""
         target = frac if (not self.clf or self.clf.white_bottom) else 1 - frac
         start = self._bar_value
         self._bar_value = target
@@ -626,10 +648,10 @@ class App(ctk.CTk):
         box.configure(state="normal")
         box.delete("1.0", "end")
         if self.tracker.joined_midgame:
-            box.insert("end", f"Übernommen bei Zug {root.fullmove_number} "
-                              f"({'Weiß' if root.turn else 'Schwarz'} am Zug)\n\n", "note")
+            box.insert("end", f"Joined at move {root.fullmove_number} "
+                              f"({'White' if root.turn else 'Black'} to move)\n\n", "note")
         if not b.move_stack:
-            box.insert("end", "Noch keine Züge.", "num")
+            box.insert("end", "No moves yet.", "num")
         else:
             tmp = root.copy(stack=False)
             n = len(b.move_stack)
@@ -646,7 +668,7 @@ class App(ctk.CTk):
                 tmp.push(mv)
         box.see("end")
         box.configure(state="disabled")
-        self.moves_info.configure(text=f"{len(b.move_stack)} Halbzüge" if b.move_stack else "")
+        self.moves_info.configure(text=f"{len(b.move_stack)} plies" if b.move_stack else "")
 
     def pgn_text(self) -> str:
         game = chess.pgn.Game.from_board(self.tracker.board)
@@ -656,7 +678,7 @@ class App(ctk.CTk):
     def copy_pgn(self) -> None:
         self.clipboard_clear()
         self.clipboard_append(self.pgn_text())
-        self.notify("PGN in die Zwischenablage kopiert")
+        self.notify("PGN copied to the clipboard")
 
     # ---------- HUD ----------
     def hud_default_pos(self) -> tuple[int, int]:
@@ -681,13 +703,13 @@ class App(ctk.CTk):
             self.hud.hide()
 
     def on_hud_moved(self, x: int, y: int) -> None:
-        # nicht auf dem Brett liegen lassen, sonst stoert das HUD die Erkennung
+        # keep the HUD off the board, otherwise it disturbs the recognition
         if self.region:
             rx, ry, rw, rh = self.region
             if x < rx + rw and x + HUD_W > rx and y < ry + rh and y + HUD_H > ry:
                 x, y = self.hud_default_pos()
                 self.hud.move_to(x, y)
-                self.notify("Status-Overlay neben das Brett verschoben", AMBER)
+                self.notify("Status overlay moved next to the board", AMBER)
         self.cfg["hud_pos"] = [int(x), int(y)]
         save_config(self.cfg)
 
@@ -696,32 +718,32 @@ class App(ctk.CTk):
         if self.engine:
             eng = ("ok", self.engine.name[:20])
         elif path and os.path.isfile(path):
-            eng = ("off", "bereit")
+            eng = ("off", "ready")
         else:
-            eng = ("bad", "nicht gefunden")
-        board = ("ok", f"{self.region[2]}×{self.region[3]} px") if self.clf else ("bad", "nicht kalibriert")
+            eng = ("bad", "not found")
+        board = ("ok", f"{self.region[2]}×{self.region[3]} px") if self.clf else ("bad", "not calibrated")
         if not self.running:
             det = sync = off = ("off", "—")
         else:
             if self.block_reason:
-                off = ("warn", "pausiert")
+                off = ("warn", "paused")
                 det = ("off", "—")
             else:
-                off = ("ok", "lokales Programm")
+                off = ("ok", "local program")
                 n = len(self.last_obs) if self.last_obs else 0
-                det = ("ok", f"stabil · {n} Figuren") if self.stable >= 1 else ("warn", "Bewegung …")
-            sync = {"ok": ("ok", "synchron"), "joined": ("ok", "übernommen"),
-                    "desync": ("warn", "nicht synchron")}[self.sync]
+                det = ("ok", f"stable · {n} pieces") if self.stable >= 1 else ("warn", "moving …")
+            sync = {"ok": ("ok", "in sync"), "joined": ("ok", "joined"),
+                    "desync": ("warn", "out of sync")}[self.sync]
         ovl = ("off", "—")
         if self.overlay is not None:
-            ovl = ("ok", "aktiv") if self.capture_excluded else ("warn", "Fallback-Modus")
-        return [("Engine", *eng), ("Brett", *board), ("Erkennung", *det),
-                ("Partie", *sync), ("Offline-Schutz", *off), ("Brett-Overlay", *ovl)]
+            ovl = ("ok", "active") if self.capture_excluded else ("warn", "fallback mode")
+        return [("Engine", *eng), ("Board", *board), ("Recognition", *det),
+                ("Game", *sync), ("Offline guard", *off), ("Board overlay", *ovl)]
 
     def refresh_hud(self) -> None:
         checks = self.checks()
-        # Chips in der Kopfzeile
-        chip_map = {"Engine": checks[0], "Brett": checks[1], "Sync": checks[3], "Offline": checks[4]}
+        # chips in the header
+        chip_map = {"Engine": checks[0], "Board": checks[1], "Sync": checks[3], "Offline": checks[4]}
         colors = {"ok": GREEN, "warn": AMBER, "bad": RED, "off": MUTED}
         for key, (_, level, _) in chip_map.items():
             if self._chip_cache.get(key) != level:
@@ -732,25 +754,25 @@ class App(ctk.CTk):
             return
         b = self.tracker.board
         if not self.running:
-            state, text = "stopped", "Gestoppt"
+            state, text = "stopped", "Stopped"
         elif self.block_reason:
-            state, text = "paused", "Pausiert"
+            state, text = "paused", "Paused"
         elif self.sync == "desync":
             state, text = "desync", "Desync"
         elif b.is_game_over():
-            state, text = "running", "Partie beendet"
+            state, text = "running", "Game over"
         else:
-            state, text = "running", "Läuft"
-        turn = f"Zug {b.fullmove_number} · {'Weiß' if b.turn else 'Schwarz'} am Zug"
+            state, text = "running", "Running"
+        turn = f"Move {b.fullmove_number} · {'White' if b.turn else 'Black'} to move"
         if self.running and self.my_turn():
-            turn += " · du"
+            turn += " · you"
         best = b.san(self.hint[1]) if self.hint else None
-        footer = (f"{self.loop_ms:.0f} ms/Bild · {self.cfg['zeit']:.1f} s · Stärke {self.cfg['staerke']}"
+        footer = (f"{self.loop_ms:.0f} ms/frame · {self.cfg['think_time']:.1f} s · skill {self.cfg['skill']}"
                   "  ·  F8 Start · F9 HUD")
         self.hud.update(state, text, best, self.eval_short if self.hint else "", self.eval_frac,
                         turn, checks, footer)
 
-    # ---------- Kalibrierung ----------
+    # ---------- Calibration ----------
     def calibrate(self) -> None:
         was_running = self.running
         self.stop()
@@ -761,16 +783,16 @@ class App(ctk.CTk):
             self.hud.win.withdraw()
         self.withdraw()
         self.update()
-        self.after(250)   # warten, bis das Fenster wirklich weg ist
+        self.after(250)   # wait until the window is really gone
         shot = grab(self.sct, (mon["left"], mon["top"], mon["width"], mon["height"]))
-        hint = ("Stellung aus dem FEN-Feld muss sichtbar sein" if fen_board
-                else "Grundstellung muss sichtbar sein (für laufende Partien: FEN eintragen)")
+        hint = ("The position from the FEN field must be visible" if fen_board
+                else "The start position must be visible (for games in progress: enter a FEN)")
         result = select_region(self, mon, shot, hint)
         self.deiconify()
         if hud_was:
             self.hud.win.deiconify()
         if result is None:
-            self.set_status("Kalibrierung abgebrochen")
+            self.set_status("Calibration cancelled")
             return
         region, crop = result
         try:
@@ -779,8 +801,8 @@ class App(ctk.CTk):
             else:
                 clf = PieceClassifier.from_start_position(crop)
         except ValueError as e:
-            self.set_status("Kalibrierung fehlgeschlagen – Stellung sichtbar?", RED)
-            self.notify("Kalibrierung fehlgeschlagen", RED)
+            self.set_status("Calibration failed – is the position visible?", RED)
+            self.notify("Calibration failed", RED)
             self.set_preview(Image.fromarray(cv2.resize(crop, (PREVIEW, PREVIEW))[:, :, ::-1]))
             print(e)
             return
@@ -793,18 +815,18 @@ class App(ctk.CTk):
             self.update_moves()
         self._refresh_region_label()
         self.set_preview(Image.fromarray(cv2.resize(crop, (PREVIEW, PREVIEW))[:, :, ::-1]))
-        self.set_status("Kalibrierung erfolgreich", GREEN)
-        self.notify("Brett kalibriert ✓")
+        self.set_status("Calibration successful", GREEN)
+        self.notify("Board calibrated ✓")
         if self.hud.visible and not self.cfg.get("hud_pos"):
             self.hud.move_to(*self.hud_default_pos())
         if was_running:
             self.start()
 
-    # ---------- Laufende Partie uebernehmen ----------
+    # ---------- Joining a game in progress ----------
     def my_color(self) -> bool:
-        side = self.cfg["seite"]
-        if side in ("Weiß", "Schwarz"):
-            return side == "Weiß"
+        side = self.cfg["side"]
+        if side in ("White", "Black"):
+            return side == "White"
         return bool(self.clf.white_bottom) if self.clf else chess.WHITE
 
     def join_board(self, board: chess.Board, source: str) -> None:
@@ -812,13 +834,13 @@ class App(ctk.CTk):
         self.sync = "joined"
         self.clear_hint()
         self.update_moves()
-        turn = "Weiß" if board.turn else "Schwarz"
-        self.set_status(f"Partie übernommen ({source}) · {turn} am Zug", GREEN if self.running else MUTED)
-        self.notify(f"Laufende Partie übernommen · {turn} am Zug")
+        turn = "White" if board.turn else "Black"
+        self.set_status(f"Game joined ({source}) · {turn} to move", GREEN if self.running else MUTED)
+        self.notify(f"Joined the game in progress · {turn} to move")
         self.request_if_my_turn()
 
     def set_orientation(self, white_bottom: bool) -> None:
-        """Brett ist im Schachprogramm gedreht -> Ausrichtung umstellen und speichern."""
+        """The board is flipped in the chess program -> switch orientation and save it."""
         if not self.clf or self.clf.white_bottom == white_bottom:
             return
         self.clf.white_bottom = white_bottom
@@ -828,24 +850,24 @@ class App(ctk.CTk):
             pass
         self._refresh_region_label()
         self.clear_hint()
-        self.notify(f"Brett gedreht erkannt – unten ist jetzt {'Weiß' if white_bottom else 'Schwarz'}", AMBER)
+        self.notify(f"Flipped board detected – {'White' if white_bottom else 'Black'} is now at the bottom", AMBER)
 
     def _turn_candidates(self, placement: dict[int, str]) -> list[bool]:
-        opt = self.cfg["am_zug"]
-        if opt == "Weiß":
+        opt = self.cfg["to_move"]
+        if opt == "White":
             return [chess.WHITE]
-        if opt == "Schwarz":
+        if opt == "Black":
             return [chess.BLACK]
         guess = guess_turn(placement)
         first = guess if guess is not None else self.my_color()
         return [first, not first]
 
     def join_from_image(self, img: np.ndarray, auto: bool = False) -> bool:
-        """Stellung aus einem Bild uebernehmen: Regeln erzwingen, Ausrichtung pruefen,
-        Zugrecht bestimmen. auto=True: stilles Neueinlesen nach einem Desync."""
+        """Take over the position from an image: enforce the rules, check the
+        orientation, decide the side to move. auto=True: quiet re-read after a desync."""
         reading = self.clf.read_position(img)
         if not reading.placement:
-            self.set_status("Übernehmen nicht möglich: keine Figuren erkannt", AMBER)
+            self.set_status("Cannot take over: no pieces detected", AMBER)
             return False
         self.set_orientation(reading.white_bottom)
         board = None
@@ -855,40 +877,40 @@ class App(ctk.CTk):
             if b is not None and b.is_valid():
                 board = b
                 break
-        # Erkennung neu aufsetzen (Ausrichtung kann sich geaendert haben)
+        # restart recognition (the orientation may have changed)
         self.last_obs, self.stable = self.clf.classify_board(img), 1
         if board is None:
             b = board_from_observed(reading.placement, turns[0])
-            why = explain_invalid(b) if b is not None else "keine Figuren erkannt"
+            why = explain_invalid(b) if b is not None else "no pieces detected"
             self.sync = "desync"
             self.fen_entry.delete(0, "end")
             self.fen_entry.insert(0, b.fen() if b is not None else "")
-            self.set_status(f"Übernehmen nicht möglich: {why} – FEN links prüfen & laden", AMBER)
-            self.notify("Stellung unsicher – FEN prüfen", AMBER)
+            self.set_status(f"Cannot take over: {why} – check the FEN on the left and load it", AMBER)
+            self.notify("Position uncertain – check the FEN", AMBER)
             return False
-        # erkannte Stellung ins FEN-Feld: kann dort korrigiert und neu geladen werden
+        # recognized position goes into the FEN field, where it can be fixed and reloaded
         self.fen_entry.delete(0, "end")
         self.fen_entry.insert(0, board.fen())
         if auto:
             self.tracker.set_board(board)
             self.sync = "joined"
-            self.notify("Automatisch neu eingelesen")
+            self.notify("Re-read automatically")
             self._after_position_change()
         else:
-            self.join_board(board, "Bildschirm")
+            self.join_board(board, "screen")
         if reading.fixes:
-            self.notify(f"Stellung übernommen · {reading.fixes} Feld(er) per Regel korrigiert – FEN prüfen",
+            self.notify(f"Position taken over · {reading.fixes} square(s) fixed by the rules – check the FEN",
                         AMBER)
         return True
 
     def join_from_screen(self) -> None:
         if not self.clf or not self.region:
-            self.set_status("Bitte zuerst das Brett auswählen & kalibrieren", RED)
+            self.set_status("Please select and calibrate the board first", RED)
             return
         x, y, w, h = self.region
         reason = winapi.online_block_reason(x + w // 2, y + h // 2)
         if reason:
-            self.set_status(f"Pausiert: {reason} – nur für Offline-Programme", AMBER)
+            self.set_status(f"Paused: {reason} – offline programs only", AMBER)
             return
         self.join_from_image(self.capture())
 
@@ -900,7 +922,7 @@ class App(ctk.CTk):
             board = chess.Board(fen)
         except ValueError:
             if not quiet:
-                self.set_status("FEN ist ungültig", RED)
+                self.set_status("FEN is invalid", RED)
             return None
         if not board.is_valid():
             if not quiet:
@@ -914,41 +936,41 @@ class App(ctk.CTk):
             self.join_board(board, "FEN")
             self.last_obs, self.stable = None, 0
 
-    # ---------- Start / Stop ----------
+    # ---------- Start / stop ----------
     def toggle(self) -> None:
         self.stop() if self.running else self.start()
 
     def start(self) -> None:
         if not self.clf:
-            self.set_status("Bitte zuerst das Brett auswählen & kalibrieren", RED)
-            self.notify("Erst das Brett kalibrieren", RED)
+            self.set_status("Please select and calibrate the board first", RED)
+            self.notify("Calibrate the board first", RED)
             return
         path = self.sf_entry.get().strip().strip('"')
         if not os.path.isfile(path):
-            self.set_status("stockfish.exe nicht gefunden – Pfad wählen", RED)
-            self.notify("Stockfish nicht gefunden", RED)
+            self.set_status("stockfish.exe not found – choose its path", RED)
+            self.notify("Stockfish not found", RED)
             return
         if self.engine is None or self.engine.path != path:
             if self.engine:
                 self.engine.close()
             try:
-                self.engine = EngineWorker(path, self.cfg["zeit"], self.cfg["staerke"])
+                self.engine = EngineWorker(path, self.cfg["think_time"], self.cfg["skill"])
             except Exception as e:
                 self.engine = None
-                self.set_status(f"Engine-Start fehlgeschlagen: {e}", RED)
+                self.set_status(f"Engine failed to start: {e}", RED)
                 return
             self.cfg["stockfish"] = path
             save_config(self.cfg)
         self.engine_label.configure(text=f"✓ {self.engine.name}", text_color=GREEN)
         self.create_overlay()
-        # Partie NICHT zuruecksetzen: Das erste stabile Bild entscheidet, ob die
-        # bekannte Partie weiterlaeuft, neu beginnt oder uebernommen werden muss.
+        # Do NOT reset the game: the first stable frame decides whether the known
+        # game continues, a new one starts, or the position has to be taken over.
         self.need_join = True
         self.last_obs, self.stable = None, 0
         self.running = True
         self.start_btn.configure(text="■  Stop  (F8)", fg_color=RED_DARK, hover_color="#b91c1c")
-        self.set_status("Läuft – lese Stellung ein …", GREEN)
-        self.notify("Gestartet")
+        self.set_status("Running – reading the position …", GREEN)
+        self.notify("Started")
 
     def stop(self) -> None:
         was = self.running
@@ -957,9 +979,9 @@ class App(ctk.CTk):
         self.clear_hint()
         self.block_reason = None
         self.start_btn.configure(text="▶  Start  (F8)", fg_color=GREEN_DARK, hover_color="#15803d")
-        self.set_status("Gestoppt")
+        self.set_status("Stopped")
         if was:
-            self.notify("Gestoppt", MUTED)
+            self.notify("Stopped", MUTED)
 
     def new_game(self) -> None:
         self.tracker.reset()
@@ -967,8 +989,8 @@ class App(ctk.CTk):
         self.clear_hint()
         self.last_obs, self.stable = None, 0
         self.update_moves()
-        self.set_status("Neue Partie – Grundstellung angenommen", GREEN if self.running else MUTED)
-        self.notify("Neue Partie")
+        self.set_status("New game – start position assumed", GREEN if self.running else MUTED)
+        self.notify("New game")
         self.request_if_my_turn()
 
     def on_close(self) -> None:
@@ -987,7 +1009,7 @@ class App(ctk.CTk):
         ov.geometry(f"{w}x{h}+{x}+{y}")
         ov.attributes("-topmost", True)
         ov.attributes("-transparentcolor", TRANSPARENT)
-        ov.attributes("-alpha", self.cfg["deckkraft"])
+        ov.attributes("-alpha", self.cfg["opacity"])
         ov.configure(bg=TRANSPARENT)
         canvas = tk.Canvas(ov, width=w, height=h, bg=TRANSPARENT, highlightthickness=0)
         canvas.pack()
@@ -1013,7 +1035,7 @@ class App(ctk.CTk):
         self.hint = None
         if had or self.best_label.cget("text") != "—":
             self.best_label.configure(text="—", text_color=MUTED)
-            self.eval_label.configure(text="Bewertung: —")
+            self.eval_label.configure(text="Evaluation: —")
             self.pv_label.configure(text="")
 
     def _square_rects(self, move: chess.Move, w: float, h: float):
@@ -1039,13 +1061,13 @@ class App(ctk.CTk):
         arrow = c.create_line(fcx, fcy, fcx, fcy, fill="#007a00", width=lw * 2, arrow="last",
                               arrowshape=(lw * 5, lw * 6, lw * 2), capstyle="round", tags="hint")
 
-        # Animation: Zielfeld waechst auf, Pfeil schiesst vom Start- zum Zielfeld
+        # animation: the target square grows, the arrow shoots from origin to target
         def grow(e):
             hw, hh = (tx1 - tx0) / 2 * e, (ty1 - ty0) / 2 * e
             c.coords(to_rect, tcx - hw, tcy - hh, tcx + hw, tcy + hh)
             c.coords(arrow, fcx, fcy, anim.lerp(fcx, tcx, e), anim.lerp(fcy, tcy, e))
         self.tween("hint-grow", 320, grow, ease=anim.ease_out_cubic)
-        target = self.cfg["deckkraft"]
+        target = self.cfg["opacity"]
         ov = self.overlay
         self.tween("hint-fade", 220, lambda e: ov.attributes("-alpha", target * e))
 
@@ -1056,19 +1078,19 @@ class App(ctk.CTk):
             text_color=anim.lerp_color(CARD, GREEN, e)))
         self.tween("sug-border", 700, lambda e: self.sug_card.configure(
             border_color=anim.lerp_color(GREEN_DARK, "#272c37", e)), ease=anim.ease_in_out)
-        self.eval_label.configure(text=f"Bewertung: {long}")
+        self.eval_label.configure(text=f"Evaluation: {long}")
         if pv and len(pv) > 1:
             try:
-                self.pv_label.configure(text="Variante: " + board.variation_san(pv))
+                self.pv_label.configure(text="Line: " + board.variation_san(pv))
             except ValueError:
                 self.pv_label.configure(text="")
         self.eval_short, self.eval_frac = short, frac
         self.animate_eval(frac, short)
         self.hint = (board.fen(), move)
 
-    # ---------- Hauptschleife ----------
+    # ---------- Main loop ----------
     def my_turn(self) -> bool:
-        if self.cfg["seite"] == "Beide":
+        if self.cfg["side"] == "Both":
             return True
         return self.tracker.board.turn == self.my_color()
 
@@ -1079,7 +1101,7 @@ class App(ctk.CTk):
     def capture(self) -> np.ndarray:
         if self.capture_excluded or self.overlay is None:
             return grab(self.sct, self.region)
-        self.overlay.withdraw()          # Fallback fuer aeltere Windows-Versionen
+        self.overlay.withdraw()          # fallback for older Windows versions
         self.update_idletasks()
         img = grab(self.sct, self.region)
         self.overlay.deiconify()
@@ -1090,8 +1112,8 @@ class App(ctk.CTk):
         try:
             if self.running:
                 self._poll()
-        except Exception as e:   # Oberflaeche soll bei Fehlern weiterlaufen
-            self.set_status(f"Fehler: {e}", RED)
+        except Exception as e:   # keep the UI alive on errors
+            self.set_status(f"Error: {e}", RED)
         finally:
             if self.running:
                 self.loop_ms = 0.8 * self.loop_ms + 0.2 * (time.perf_counter() - t0) * 1000
@@ -1106,11 +1128,11 @@ class App(ctk.CTk):
         self.update_moves()
         b = self.tracker.board
         if b.is_game_over():
-            self.set_status(f"Partie beendet: {b.result()}", GREEN)
-            self.notify(f"Partie beendet: {b.result()}")
+            self.set_status(f"Game over: {b.result()}", GREEN)
+            self.notify(f"Game over: {b.result()}")
         else:
-            turn = "Weiß" if b.turn else "Schwarz"
-            self.set_status(f"Zug {b.fullmove_number} · {turn} am Zug", GREEN)
+            turn = "White" if b.turn else "Black"
+            self.set_status(f"Move {b.fullmove_number} · {turn} to move", GREEN)
         self.request_if_my_turn()
 
     def _poll(self) -> None:
@@ -1119,15 +1141,15 @@ class App(ctk.CTk):
         if reason:
             if reason != self.block_reason:
                 self.clear_hint()
-                self.set_status(f"Pausiert: {reason} – nur für Offline-Programme", AMBER)
-                self.set_preview(placeholder("Pausiert", "Browser / Online-Schach erkannt"))
-                self.notify("Pausiert – nur für Offline-Programme", AMBER)
+                self.set_status(f"Paused: {reason} – offline programs only", AMBER)
+                self.set_preview(placeholder("Paused", "Browser / online chess detected"))
+                self.notify("Paused – offline programs only", AMBER)
             self.block_reason = reason
             self.last_obs, self.stable = None, 0
             return
         if self.block_reason:
             self.block_reason = None
-            self.set_status("Läuft", GREEN)
+            self.set_status("Running", GREEN)
             self.request_if_my_turn()
 
         img = self.capture()
@@ -1137,10 +1159,10 @@ class App(ctk.CTk):
         else:
             self.last_obs, self.stable = observed, 0
 
-        if self.stable == 1:   # zwei gleiche Bilder hintereinander -> Stellung stabil
+        if self.stable == 1:   # two identical frames in a row -> position is stable
             result = self.tracker.update(observed)
             if result == "desync":
-                # Grundstellung, aber gedreht? (z. B. neue Partie mit Schwarz)
+                # start position, but flipped? (e.g. a new game playing Black)
                 flipped = {63 - sq: sym for sq, sym in observed.items()}
                 if color_mismatch(START_PLACEMENT, flipped) == 0:
                     self.set_orientation(not self.clf.white_bottom)
@@ -1150,29 +1172,29 @@ class App(ctk.CTk):
             if self.need_join:
                 self.need_join = False
                 if result == "desync":
-                    # Start mitten in einer Partie -> Stellung direkt uebernehmen
+                    # started in the middle of a game -> take the position over right away
                     if self.join_from_image(img):
                         result = "joined"
                 elif result == "same":
-                    turn = "Weiß" if self.tracker.board.turn else "Schwarz"
-                    self.set_status(f"Läuft · {turn} am Zug", GREEN)
+                    turn = "White" if self.tracker.board.turn else "Black"
+                    self.set_status(f"Running · {turn} to move", GREEN)
                     self.request_if_my_turn()
             if result in ("move", "reset"):
                 if result == "reset":
                     self.sync = "ok"
-                    self.notify("Grundstellung erkannt – neue Partie")
+                    self.notify("Start position detected – new game")
                 elif self.sync == "desync":
                     self.sync = "ok"
                 self._after_position_change()
             elif result == "desync":
                 self.clear_hint()
                 if self.sync != "desync":
-                    self.notify("Stellung passt nicht zur Partie", AMBER)
+                    self.notify("Position does not match the game", AMBER)
                 self.sync = "desync"
-                self.set_status("Stellung nicht nachvollziehbar – „Stellung übernehmen“ (F10)"
-                                + (" oder kurz warten" if self.cfg["auto_sync"] else ""), AMBER)
+                self.set_status("Cannot follow the position – “Take over position” (F10)"
+                                + (" or wait a moment" if self.cfg["auto_sync"] else ""), AMBER)
 
-        # automatische Neusynchronisation, wenn das Bild laenger stabil "falsch" ist
+        # automatic resync when the image stays "wrong" for a while
         if (self.sync == "desync" and self.cfg["auto_sync"] and self.stable == DESYNC_FRAMES):
             self.join_from_image(img, auto=True)
 
@@ -1187,7 +1209,7 @@ class App(ctk.CTk):
         if self.hint and self.hint[0] != self.tracker.board.fen():
             self.clear_hint()
 
-        # Vorschau mit eingezeichnetem Hinweis
+        # preview with the hint drawn in
         prev = cv2.resize(img, (PREVIEW, PREVIEW), interpolation=cv2.INTER_AREA)
         if self.hint:
             rects = self._square_rects(self.hint[1], PREVIEW, PREVIEW)

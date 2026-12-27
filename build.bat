@@ -1,52 +1,47 @@
 @echo off
 rem ==========================================================
-rem  Schach-Overlay - baut dist\SchachOverlay.exe
-rem  Voraussetzung: Python 3.9+ ist installiert (python im PATH)
+rem  Chess Overlay - builds dist\ChessOverlay.exe (portable)
+rem  Requires Python 3.9+ (python on PATH)
+rem  For the installer use build_installer.ps1 instead.
 rem ==========================================================
 setlocal
 cd /d "%~dp0"
 
 echo.
-echo [1/3] Python pruefen ...
+echo [1/3] Checking Python ...
 python --version >nul 2>&1
 if errorlevel 1 (
-    echo FEHLER: Python wurde nicht gefunden. Bitte von https://www.python.org installieren
-    echo         und beim Setup "Add python.exe to PATH" anhaken.
-    goto :fehler
+    echo ERROR: Python was not found. Install it from https://www.python.org
+    echo        and tick "Add python.exe to PATH" during setup.
+    goto :failed
 )
 python --version
 
 echo.
-echo [2/3] Pakete installieren ...
+echo [2/3] Installing packages ...
 python -m pip install --upgrade -r requirements.txt
-if errorlevel 1 goto :fehler
+if errorlevel 1 goto :failed
 
 echo.
-echo [3/3] exe bauen ...
-python -m PyInstaller --noconfirm --onefile --windowed ^
-    --name SchachOverlay ^
-    --icon icon.ico ^
-    --add-data "icon.ico;." ^
-    --collect-data customtkinter ^
-    --exclude-module test_vision ^
-    main.py
-if errorlevel 1 goto :fehler
+echo [3/3] Building the exe ...
+python -m PyInstaller --noconfirm ChessOverlay.spec
+if errorlevel 1 goto :failed
 
 echo.
 echo ==========================================================
-echo  Fertig: %~dp0dist\SchachOverlay.exe
+echo  Done: %~dp0dist\ChessOverlay.exe
 if exist "dist\stockfish\stockfish*.exe" (
-    echo  Stockfish gefunden: dist\stockfish
+    echo  Stockfish found: dist\stockfish
 ) else (
-    echo  Hinweis: Stockfish fehlt noch. stockfish.exe von
-    echo  https://stockfishchess.org/download/ nach dist\stockfish\ legen.
+    echo  Note: Stockfish is still missing. Put stockfish.exe from
+    echo  https://stockfishchess.org/download/ into dist\stockfish\
 )
 echo ==========================================================
 pause
 exit /b 0
 
-:fehler
+:failed
 echo.
-echo Build fehlgeschlagen - siehe Meldungen oben.
+echo Build failed - see the messages above.
 pause
 exit /b 1

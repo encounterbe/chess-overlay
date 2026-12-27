@@ -1,4 +1,4 @@
-"""Stockfish im Hintergrund-Thread, damit die Oberflaeche fluessig bleibt."""
+"""Runs Stockfish in a background thread so the UI stays responsive."""
 from __future__ import annotations
 
 import queue
@@ -14,11 +14,11 @@ class EngineWorker:
     def __init__(self, path: str, think_time: float = 0.5, skill: int = 20) -> None:
         kwargs = {}
         if sys.platform == "win32":
-            # kein schwarzes Konsolenfenster fuer stockfish.exe in der .exe-Version
+            # no black console window for stockfish.exe in the frozen .exe
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         self.path = path
         self.engine = chess.engine.SimpleEngine.popen_uci(path, **kwargs)
-        self.name = self.engine.id.get("name", "UCI-Engine")
+        self.name = self.engine.id.get("name", "UCI engine")
         self.think_time = think_time
         self._skill_pending: int | None = skill
         self._jobs: queue.Queue = queue.Queue()
@@ -27,10 +27,10 @@ class EngineWorker:
         self._thread.start()
 
     def set_skill(self, skill: int) -> None:
-        self._skill_pending = skill   # wird vor der naechsten Analyse im Thread gesetzt
+        self._skill_pending = skill   # applied in the worker thread before the next analysis
 
     def request(self, board: chess.Board) -> None:
-        while True:   # alte, noch nicht bearbeitete Auftraege verwerfen
+        while True:   # drop older jobs that have not been processed yet
             try:
                 self._jobs.get_nowait()
             except queue.Empty:
@@ -52,7 +52,7 @@ class EngineWorker:
                 continue
             pv = info.get("pv")
             if pv:
-                # PovScore: .pov(farbe) bzw. .white(); pv = Hauptvariante
+                # PovScore: .pov(color) or .white(); pv = principal variation
                 self.results.put((board.fen(), pv[0], info["score"], list(pv[:6])))
 
     def close(self) -> None:

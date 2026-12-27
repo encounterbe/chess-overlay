@@ -1,9 +1,9 @@
-"""Kleines Status-Overlay (HUD): immer im Vordergrund, verschiebbar, halbtransparent.
+"""Small status overlay (HUD): always on top, draggable, semi-transparent.
 
-Zeigt auf einen Blick, ob alles laeuft: Engine, Brett, Erkennung, Synchronisation,
-Offline-Schutz - dazu den aktuellen Vorschlag mit Bewertungsbalken.
-Gezeichnet wird komplett auf einem tk.Canvas (schnell, abgerundete Ecken ueber
-eine Transparenzfarbe).
+Shows at a glance whether everything works: engine, board, recognition, sync,
+offline guard, plus the current suggestion with an evaluation bar.
+Everything is drawn on a single tk.Canvas (fast; rounded corners via a
+transparent color key).
 """
 from __future__ import annotations
 
@@ -13,9 +13,10 @@ import tkinter as tk
 
 import anim
 import winapi
+from version import APP_NAME
 
 W, H = 290, 268
-KEY = "#010203"            # Transparenzfarbe fuer die runden Ecken
+KEY = "#010203"            # transparent color key for the rounded corners
 BG = "#12151b"
 BORDER = "#2a303c"
 TEXT = "#e5e7eb"
@@ -65,29 +66,29 @@ class StatusHUD:
         except Exception:
             pass
 
-        # ganzes Fenster verschiebbar (die Buttons reagieren zusaetzlich auf Loslassen)
+        # the whole window is draggable (buttons additionally react on release)
         c.bind("<ButtonPress-1>", self._drag_start)
         c.bind("<B1-Motion>", self._drag_move)
         c.bind("<ButtonRelease-1>", self._drag_end)
         self._pulse()
 
-    # ---------- Aufbau ----------
+    # ---------- Layout ----------
     def _build(self) -> None:
         c = self.c
         rounded_rect(c, 1, 1, W - 1, H - 1, 18, fill=BORDER, outline="", tags="bg")
         rounded_rect(c, 2, 2, W - 2, H - 2, 17, fill=BG, outline="", tags="bg")
-        c.create_text(16, 20, text="♞  Schach-Overlay", anchor="w", fill=TEXT,
+        c.create_text(16, 20, text=f"♞  {APP_NAME}", anchor="w", fill=TEXT,
                       font=(FONT, 10, "bold"), tags="title")
         self.dot = c.create_oval(0, 0, 0, 0, fill=STATE_COLOR["stopped"], outline="")
-        self.state_txt = c.create_text(W - 68, 20, text="GESTOPPT", anchor="e", fill=MUTED,
+        self.state_txt = c.create_text(W - 68, 20, text="STOPPED", anchor="e", fill=MUTED,
                                        font=(FONT, 8, "bold"), tags="state")
-        # Buttons rechts oben
+        # buttons top right
         self.toggle_txt = self._button(W - 50, 20, "▶", "toggle", self.on_toggle)
         self._button(W - 24, 20, "✕", "hide", self.on_hide)
         c.create_line(14, 38, W - 14, 38, fill=BORDER)
 
-        # bester Zug + Bewertung
-        c.create_text(16, 52, text="BESTER ZUG", anchor="w", fill=MUTED, font=(FONT, 7, "bold"))
+        # best move + evaluation
+        c.create_text(16, 52, text="BEST MOVE", anchor="w", fill=MUTED, font=(FONT, 7, "bold"))
         self.best_txt = c.create_text(16, 76, text="—", anchor="w", fill=GREEN,
                                       font=(FONT, 20, "bold"))
         self.eval_txt = c.create_text(W - 16, 76, text="", anchor="e", fill=TEXT,
@@ -97,7 +98,7 @@ class StatusHUD:
         self.eval_fill = rounded_rect(c, 16, 110, W // 2, 118, 4, fill="#e5e7eb", outline="")
         c.create_line(W // 2, 108, W // 2, 120, fill="#4b5263")
 
-        # Status-Checks
+        # status checks
         self.check_items = []
         for i in range(6):
             y = 138 + i * 19
@@ -117,7 +118,7 @@ class StatusHUD:
         c.tag_bind(tag, "<ButtonRelease-1>", lambda e: None if self._dragged else cmd())
         return txt
 
-    # ---------- Sichtbarkeit ----------
+    # ---------- Visibility ----------
     def show(self, x: int, y: int) -> None:
         self.win.geometry(f"{W}x{H}+{int(x)}+{int(y)}")
         if self.visible:
@@ -128,7 +129,7 @@ class StatusHUD:
         start = float(self.win.attributes("-alpha"))
         anim.tween(self.win, "hud-alpha", 260,
                    lambda e: self.win.attributes("-alpha", anim.lerp(start, self.alpha, e)))
-        # kleiner "Slide" von unten
+        # small slide-in from below
         anim.tween(self.win, "hud-slide", 320,
                    lambda e: self.win.geometry(f"+{int(x)}+{int(y + 14 * (1 - e))}"),
                    ease=anim.ease_out_back)
@@ -152,7 +153,7 @@ class StatusHUD:
         except Exception:
             pass
 
-    # ---------- Verschieben ----------
+    # ---------- Dragging ----------
     def _drag_start(self, e) -> None:
         self._drag = (e.x_root - self.win.winfo_x(), e.y_root - self.win.winfo_y())
         self._dragged = False
@@ -173,7 +174,7 @@ class StatusHUD:
         anim.tween(self.win, "hud-move", 260,
                    lambda e: self.win.geometry(f"+{int(anim.lerp(x0, x, e))}+{int(anim.lerp(y0, y, e))}"))
 
-    # ---------- Inhalt ----------
+    # ---------- Content ----------
     def update(self, state: str, state_text: str, best: str | None, eval_text: str,
                eval_frac: float, turn_text: str, checks, footer: str) -> None:
         if not self.visible:
@@ -190,7 +191,7 @@ class StatusHUD:
         if best != self._best:
             self._best = best
             c.itemconfigure(self.best_txt, text=best)
-            if best != "—":   # neuer Vorschlag: von unten einblenden
+            if best != "—":   # new suggestion: fade in from below
                 anim.tween(c, "hud-best", 300, lambda e: (
                     c.coords(self.best_txt, 16, 76 + 10 * (1 - e)),
                     c.itemconfigure(self.best_txt, fill=anim.lerp_color(BG, GREEN, e))))
@@ -227,7 +228,7 @@ class StatusHUD:
         c.itemconfigure(self.footer, text=footer)
 
     def _pulse(self) -> None:
-        """Statuspunkt pulsiert, solange das Programm laeuft."""
+        """The status dot pulses while the program is running."""
         try:
             t = time.perf_counter()
             col = STATE_COLOR.get(self.state, MUTED)

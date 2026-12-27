@@ -1,5 +1,5 @@
-"""Test ohne Bildschirm: rendert kuenstliche Brettbilder und prueft, ob
-Erkennung + Partie-Tracking die Zuege korrekt nachvollziehen.
+"""Headless test: renders synthetic board images and checks that recognition
+and game tracking follow the moves correctly.
 
     python test_vision.py
 """
@@ -9,9 +9,9 @@ import chess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from tracker import GameTracker, board_from_observed, guess_turn, placement
 import random
 
+from tracker import GameTracker, board_from_observed, guess_turn, placement
 from vision import PieceClassifier, solve_constraints, square_to_screen
 
 SQ = 80
@@ -33,17 +33,17 @@ def render(board: chess.Board, white_bottom: bool, highlight: tuple[int, ...] = 
             fill, stroke = ((255, 255, 255), (0, 0, 0)) if p.color else ((20, 20, 20), (0, 0, 0))
             d.text((c * SQ + SQ / 2, r * SQ + SQ / 2), GLYPH[p.symbol().lower()], font=FONT,
                    anchor="mm", fill=fill, stroke_width=2, stroke_fill=stroke)
-    return np.array(img)[:, :, ::-1].copy()   # RGB -> BGR wie bei mss
+    return np.array(img)[:, :, ::-1].copy()   # RGB -> BGR like mss
 
 
-# Partie mit Rochade, en passant und Unterverwandlung
+# a game with castling, en passant and an underpromotion
 MOVES = ("e2e4 d7d5 e4e5 f7f5 e5f6 g8f6 g1f3 e7e6 f1e2 f8e7 e1g1 e8g8 "
          "d2d4 b7b5 c2c4 b5c4 a2a3 c4c3 a3a4 c3b2 a4a5 b2a1n").split()
 
 
 def run(white_bottom: bool) -> None:
     clf = PieceClassifier.from_start_position(render(chess.Board(), white_bottom))
-    assert clf.white_bottom == white_bottom, "Orientierung falsch erkannt"
+    assert clf.white_bottom == white_bottom, "orientation detected incorrectly"
 
     truth, tracker = chess.Board(), GameTracker()
     for uci in MOVES:
@@ -53,18 +53,18 @@ def run(white_bottom: bool) -> None:
         observed = clf.classify_board(img)
         types_ok = observed == placement(truth)
         status = tracker.update(observed)
-        assert status == "move", f"{uci}: Status {status}"
+        assert status == "move", f"{uci}: status {status}"
         assert tracker.board.fen() == truth.fen(), f"{uci}: {tracker.board.fen()} != {truth.fen()}"
         if not types_ok:
-            print(f"  Hinweis: Figurentyp nach {uci} teilweise falsch erkannt (Tracking trotzdem korrekt)")
-    # Zurueck zur Grundstellung -> automatischer Reset
+            print(f"  note: piece type partly misread after {uci} (tracking still correct)")
+    # back to the start position -> automatic reset
     assert tracker.update(clf.classify_board(render(chess.Board(), white_bottom))) == "reset"
-    print(f"OK  (Weiss {'unten' if white_bottom else 'oben'}): {len(MOVES)} Zuege korrekt verfolgt, "
-          f"Endstellung {truth.fen()}")
+    print(f"OK  (White at the {'bottom' if white_bottom else 'top'}): {len(MOVES)} moves tracked correctly, "
+          f"final position {truth.fen()}")
 
 
 def run_midgame(white_bottom: bool) -> None:
-    """Einstieg in eine laufende Partie: Stellung uebernehmen und weiter verfolgen."""
+    """Joining a game in progress: take over the position and keep tracking."""
     clf = PieceClassifier.from_start_position(render(chess.Board(), white_bottom))
     truth = chess.Board()
     for uci in MOVES[:10]:
@@ -72,12 +72,12 @@ def run_midgame(white_bottom: bool) -> None:
     observed = clf.classify_board(render(truth, white_bottom))
     board = board_from_observed(observed, truth.turn)
     assert board.is_valid(), board.status()
-    assert board.board_fen() == truth.board_fen(), "Stellung falsch erkannt"
+    assert board.board_fen() == truth.board_fen(), "position recognized incorrectly"
     assert board.castling_xfen() == truth.castling_xfen(), (board.castling_xfen(), truth.castling_xfen())
 
     tracker = GameTracker()
-    assert tracker.update(observed) == "desync"     # passt nicht zur Grundstellung ...
-    tracker.set_board(board)                        # ... also uebernehmen
+    assert tracker.update(observed) == "desync"     # does not match the start position ...
+    tracker.set_board(board)                        # ... so take it over
     for uci in MOVES[10:]:
         move = chess.Move.from_uci(uci)
         truth.push(move)
@@ -85,19 +85,19 @@ def run_midgame(white_bottom: bool) -> None:
         assert tracker.board.board_fen() == truth.board_fen(), uci
     assert tracker.joined_midgame and tracker.start_board().board_fen() == board.board_fen()
 
-    # Schach -> Zugrecht wird erkannt
+    # check -> side to move is detected
     check = chess.Board("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3")
     assert guess_turn(placement(check)) == chess.WHITE
 
-    # Desync -> resync aus dem Bild
+    # desync -> resync from the image
     tracker2 = GameTracker()
     assert tracker2.resync(observed) is not None and tracker2.board.board_fen() == board.board_fen()
 
-    # Kalibrierung direkt aus einer Stellung mitten in der Partie (FEN)
+    # calibration straight from a mid-game position (FEN)
     clf2 = PieceClassifier.from_position(render(board, white_bottom), board, fallback=clf)
-    assert clf2.white_bottom == white_bottom, "Orientierung (FEN) falsch erkannt"
+    assert clf2.white_bottom == white_bottom, "orientation (FEN) detected incorrectly"
     assert color_ok(clf2.classify_board(render(board, white_bottom)), placement(board))
-    print(f"OK  (Weiss {'unten' if white_bottom else 'oben'}): Einstieg bei Zug 6, Rest korrekt verfolgt")
+    print(f"OK  (White at the {'bottom' if white_bottom else 'top'}): joined at move 6, rest tracked correctly")
 
 
 def color_ok(a, b) -> bool:
@@ -105,36 +105,36 @@ def color_ok(a, b) -> bool:
 
 
 def run_flipped() -> None:
-    """Kalibriert mit Weiss unten, das Programm zeigt das Brett aber gedreht
-    (man spielt Schwarz). Frueher: gespiegelte Stellung -> 'Bauer zieht rueckwaerts'."""
+    """Calibrated with White at the bottom, but the program shows the board flipped
+    (you play Black). Used to give a mirrored position -> 'pawn moves backwards'."""
     clf = PieceClassifier.from_start_position(render(chess.Board(), True))
     truth = chess.Board()
     for uci in MOVES[:10]:
         truth.push_uci(uci)
     reading = clf.read_position(render(truth, False))
-    assert reading.white_bottom is False, "gedrehtes Brett nicht erkannt"
-    assert reading.placement == placement(truth), "Stellung nach Drehung falsch"
-    print("OK  gedrehtes Brett beim Einstieg erkannt")
+    assert reading.white_bottom is False, "flipped board not detected"
+    assert reading.placement == placement(truth), "position wrong after flipping"
+    print("OK  flipped board detected when joining")
 
 
 def run_constraints() -> None:
-    """Regeln: zwei weisse Koenige -> der unsicherere wird zur naechstbesten Figur,
-    Bauer auf der Grundreihe -> naechstbeste Figur, fehlender Koenig wird ergaenzt."""
+    """Rules: two white kings -> the less certain one becomes its next best piece,
+    pawn on a back rank -> next best piece, a missing king is added."""
     placed = {
         chess.E1: [(0.10, "K"), (0.30, "Q")],
-        chess.D1: [(0.20, "K"), (0.25, "Q")],      # zweiter Koenig -> Dame
-        chess.A8: [(0.10, "p"), (0.40, "r")],      # Bauer auf Grundreihe -> Turm
-        chess.E8: [(0.15, "q"), (0.18, "k")],      # kein schwarzer Koenig -> hier
+        chess.D1: [(0.20, "K"), (0.25, "Q")],      # second king -> queen
+        chess.A8: [(0.10, "p"), (0.40, "r")],      # pawn on the back rank -> rook
+        chess.E8: [(0.15, "q"), (0.18, "k")],      # no black king -> here
         chess.E2: [(0.05, "P"), (0.50, "B")],
     }
     placement_, fixes = solve_constraints(placed)
     assert placement_ == {chess.E1: "K", chess.D1: "Q", chess.A8: "r", chess.E8: "k", chess.E2: "P"}, placement_
     assert fixes == 3
-    print("OK  Regelkorrektur (Koenige, Grundreihe)")
+    print("OK  rule correction (kings, back rank)")
 
 
 def run_random(n_games: int = 25, seed: int = 7) -> None:
-    """Viele zufaellige Mittelspielstellungen in beiden Ausrichtungen einlesen."""
+    """Read many random middlegame positions in both orientations."""
     rng = random.Random(seed)
     clf = PieceClassifier.from_start_position(render(chess.Board(), True))
     ok = total = 0
@@ -149,8 +149,8 @@ def run_random(n_games: int = 25, seed: int = 7) -> None:
             r = clf.read_position(render(b, wb))
             total += 1
             ok += r.white_bottom == wb and r.placement == placement(b)
-    assert ok == total, f"nur {ok}/{total} Stellungen korrekt eingelesen"
-    print(f"OK  {ok}/{total} zufaellige Stellungen (beide Ausrichtungen) korrekt eingelesen")
+    assert ok == total, f"only {ok}/{total} positions read correctly"
+    print(f"OK  {ok}/{total} random positions (both orientations) read correctly")
 
 
 if __name__ == "__main__":
@@ -161,4 +161,4 @@ if __name__ == "__main__":
     run_flipped()
     run_constraints()
     run_random()
-    print("Alle Tests bestanden.")
+    print("All tests passed.")

@@ -21,26 +21,26 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Tests, App und Installer bauen
+      - name: Tests, build app and installer
         shell: pwsh
         run: ./build_installer.ps1 -DownloadStockfish
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SchachOverlay-Setup
-          path: release/SchachOverlay-Setup-*.exe
+          name: ChessOverlay-Setup
+          path: release/ChessOverlay-Setup-*.exe
 
-      - name: Release veröffentlichen (nur bei Tags v*)
+      - name: Publish release (tags v* only)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $exe = Get-ChildItem release/SchachOverlay-Setup-*.exe | Select-Object -First 1
+          $exe = Get-ChildItem release/ChessOverlay-Setup-*.exe | Select-Object -First 1
           $tag = "${{ github.ref_name }}"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $exe.FullName --clobber
           } else {
-            gh release create $tag $exe.FullName --title "Schach-Overlay $tag" --generate-notes
+            gh release create $tag $exe.FullName --title "Chess Overlay $tag" --generate-notes
           }
