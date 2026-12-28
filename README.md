@@ -3,6 +3,7 @@
 [![Build](https://github.com/encounterbe/chess-overlay/actions/workflows/build.yml/badge.svg)](https://github.com/encounterbe/chess-overlay/actions/workflows/build.yml)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 *A school computer science project*
 
@@ -154,6 +155,10 @@ The version number lives in `version.py`.
   and guesses castling rights; load a FEN for exact values.
 - When reading a position, the piece types must be recognized correctly (pure tracking only needs
   light/dark). If recognition fails, the program shows the reason; then use a FEN or recalibrate.
+
+## License
+
+Chess Overlay is released under the [MIT License](LICENSE).
 
 ## Stockfish license notice
 
